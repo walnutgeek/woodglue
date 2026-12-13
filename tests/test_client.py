@@ -20,11 +20,18 @@ def reject(reason: str) -> str:
     raise RpcError(-32010, f"rejected: {reason}", data={"reason": reason})
 
 
+def lookup(key: str) -> str:
+    from woodglue.rpc_errors import NotFound
+
+    raise NotFound(f"no {key}", data={"key": key})
+
+
 def _make_namespaces() -> dict[str, tuple[Namespace, NamespaceEntry]]:
     ns = Namespace()
     ns.register(hello, nsref="hello", tags=["api"])
     ns.register(pydantic_hello, nsref="pydantic_hello", tags=["api"])
     ns.register(reject, nsref="reject", tags=["api"])
+    ns.register(lookup, nsref="lookup", tags=["api"])
     return {"test": (ns, NamespaceEntry(gref="test"))}
 
 
@@ -91,6 +98,19 @@ class TestWoodglueClient(tornado.testing.AsyncHTTPTestCase):
             assert e.code == -32010
             assert e.message == "rejected: too early"
             assert e.data == {"reason": "too early"}
+
+    @tornado.testing.gen_test
+    async def test_standard_error_raised_as_its_class(self):
+        from woodglue.rpc_errors import NotFound
+
+        client = WoodglueClient(self.get_url(""))
+        try:
+            await client.call("test.lookup", key="AAPL")
+            raise AssertionError("Expected NotFound")
+        except NotFound as e:
+            assert isinstance(e, WoodglueRpcError)
+            assert type(e).__name__ == "NotFound"
+            assert (e.code, e.message, e.data) == (-32001, "no AAPL", {"key": "AAPL"})
 
     @tornado.testing.gen_test
     async def test_call_with_resolver(self):

@@ -7,6 +7,10 @@ from `x-global-ref` in the OpenAPI spec. Uses Tornado's `AsyncHTTPClient`.
 The bearer token is, in order: `token`; the admin token of a local server's
 `data_dir`; or the token `wgl login` stored for `base_url`
 (see `woodglue.cli_login`).
+
+A JSON-RPC error response raises `WoodglueRpcError`, or for a standard code the
+matching class from `woodglue.rpc_errors` (e.g. `NotFound`), which is also a
+`WoodglueRpcError`.
 """
 
 from __future__ import annotations
@@ -19,18 +23,8 @@ from typing import Any
 from pydantic import BaseModel
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
-
-class WoodglueRpcError(Exception):
-    """
-    Raised when the server returns a JSON-RPC error response. `data` is the
-    error object's optional `data` member, or `None` when absent.
-    """
-
-    def __init__(self, code: int, message: str, data: Any | None = None):
-        self.code: int = code
-        self.message: str = message
-        self.data: Any | None = data
-        super().__init__(f"JSON-RPC error {code}: {message}")
+from woodglue.rpc_errors import WoodglueRpcError as WoodglueRpcError
+from woodglue.rpc_errors import client_error
 
 
 def _local_admin_token(auth_db: Path) -> str | None:
@@ -165,7 +159,7 @@ class WoodglueClient:
 
         if "error" in data:
             err = data["error"]
-            raise WoodglueRpcError(err["code"], err["message"], err.get("data"))
+            raise client_error(err)
 
         result = data.get("result")
 
