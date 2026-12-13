@@ -114,7 +114,10 @@ websocket connections through the app count), even if the app keeps polling.
 woodglue removes its own Session cookie and any client-sent `X-Woodglue-*`
 header first, and keeps the app's own cookies. Websockets close when the
 viewer signs out. The process gets `WOODGLUE_URL`, the API's loopback
-address, in its environment.
+address, and `WOODGLUE_DATA_DIR`, the woodglue data directory, in its
+environment. Code that never sees the request headers, such as a JupyterLab
+kernel, can call `WoodglueClient.from_env()`, which calls the API with the
+data directory's admin token rather than as the viewer.
 
 Only trust these headers when the app is reachable through woodglue alone:
 keep it on loopback, as woodglue does for the processes it runs.

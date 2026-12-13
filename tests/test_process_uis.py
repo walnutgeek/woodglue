@@ -98,7 +98,7 @@ class ProcessUiTestCase(tornado.testing.AsyncHTTPTestCase):
             }
         )
         woodglue_url = self.get_url("")
-        self.processes = UiProcesses(config.uis, woodglue_url)
+        self.processes = UiProcesses(config.uis, woodglue_url, data_dir=Path(self._tmp.name))
         namespaces: dict[str, Any] = {}
         namespaces["system"] = (
             build_system_namespace(
@@ -148,6 +148,13 @@ class TestProxyHttp(ProcessUiTestCase):
         assert user["name"] == "echo-viewer" and user["roles"] == ["echo-viewer"]
         assert got["headers"]["X-Woodglue-Token"]
         assert got["env_woodglue_url"] == self.get_url("")
+
+    def test_process_builds_an_admin_client_from_its_environment(self) -> None:
+        self.store.ensure_admin_token()
+        session = self.session("echo-viewer")
+        resp = self.get("/ui/echo/whoami", {"Cookie": f"wgl_session={session}"})
+        assert resp.code == 200, resp.body
+        assert json.loads(resp.body)["admin"] is True
 
     def test_session_cookie_is_stripped_but_app_cookies_kept(self) -> None:
         got = self.info(self.session("echo-viewer"))

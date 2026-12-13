@@ -5,6 +5,7 @@ Run as `python ui_upstream_app.py <port> <base_path>`. Under the base path:
 
 - `GET /_health`: readiness probe.
 - `GET /info`: the request it received (path, headers, cookies) as JSON.
+- `GET /whoami`: `system.whoami` called with `WoodglueClient.from_env()`.
 - `GET /crash`: exits with status 3 right after answering.
 - `GET /stream`: sends `first`, then `second` only after `GET /release`.
 - `/ws`: a websocket that first sends the handshake headers as JSON, then
@@ -40,6 +41,14 @@ class Info(tornado.web.RequestHandler):
                 "env_woodglue_url": os.environ.get("WOODGLUE_URL"),
             }
         )
+
+
+class WhoAmI(tornado.web.RequestHandler):
+    @override
+    async def get(self) -> None:
+        from woodglue.client import WoodglueClient
+
+        self.write(await WoodglueClient.from_env().call("system.whoami"))
 
 
 class Crash(tornado.web.RequestHandler):
@@ -88,6 +97,7 @@ async def main(port: int, base: str) -> None:
         [
             (rf"{base}/_health", Health),
             (rf"{base}/info", Info),
+            (rf"{base}/whoami", WhoAmI),
             (rf"{base}/crash", Crash),
             (rf"{base}/stream", Stream),
             (rf"{base}/release", Release),
