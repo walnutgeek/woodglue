@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 
@@ -31,6 +32,18 @@ class WoodglueRpcError(Exception):
         self.message: str = message
         self.data: Any | None = data
         super().__init__(f"JSON-RPC error {code}: {message}")
+
+
+def _jsonable_params(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """
+    Convert call kwargs to JSON-compatible values, recursing into containers
+    and dumping models in mode `json`.
+
+    >>> from datetime import date
+    >>> _jsonable_params({"days": (date(2026, 1, 2),), "n": 1})
+    {'days': ['2026-01-02'], 'n': 1}
+    """
+    return to_jsonable_python(kwargs)
 
 
 def _local_admin_token(auth_db: Path) -> str | None:
@@ -129,17 +142,12 @@ class WoodglueClient:
         """
         Call a JSON-RPC method and return the deserialized result.
 
-        `kwargs` are sent as the JSON-RPC `params` object. BaseModel
-        values in kwargs are serialized via `model_dump(mode="json")`.
+        `kwargs` are sent as the JSON-RPC `params` object. Any value pydantic
+        can dump (models, nested containers, dates, enums) is serialized.
         """
         self._request_id += 1
 
-        params: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if isinstance(value, BaseModel):
-                params[key] = value.model_dump(mode="json")
-            else:
-                params[key] = value
+        params = _jsonable_params(kwargs)
 
         body = json.dumps(
             {

@@ -42,6 +42,7 @@ from typing import Any, overload
 import tornado.web
 from lythonic.compose.dag_provenance import initiated_by
 from pydantic import BaseModel, ValidationError
+from pydantic_core import to_jsonable_python
 from typing_extensions import override
 
 from woodglue.access import AccessDenied, Caller, current_caller, required_action
@@ -122,16 +123,15 @@ def _error_response(
 
 
 def _serialize_result(result: Any) -> Any:
-    """Serialize a result for JSON-RPC response."""
-    if result is None or isinstance(result, str | int | float | bool):
-        return result
-    if isinstance(result, BaseModel):
-        return result.model_dump(mode="json")
-    if isinstance(result, list):
-        return list(map(_serialize_result, result))
-    if isinstance(result, dict):
-        return {_serialize_result(k): _serialize_result(v) for k, v in result.items()}
-    return str(result)
+    """
+    Serialize a result for JSON-RPC response. Anything pydantic can dump is
+    converted (models in mode `json`); other objects fall back to `str()`.
+
+    >>> from datetime import date
+    >>> _serialize_result({"day": date(2026, 1, 2), "pair": (1, 2)})
+    {'day': '2026-01-02', 'pair': [1, 2]}
+    """
+    return to_jsonable_python(result, fallback=str)
 
 
 class JsonRpcHandler(tornado.web.RequestHandler):

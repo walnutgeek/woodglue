@@ -1,7 +1,10 @@
 """Tests for woodglue.client.WoodglueClient."""
 
 import tempfile
+from datetime import date, datetime
+from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 import tornado.testing
 from lythonic.compose.namespace import Namespace
@@ -20,8 +23,27 @@ def reject(reason: str) -> str:
     raise RpcError(-32010, f"rejected: {reason}", data={"reason": reason})
 
 
+def echo(value: Any) -> Any:
+    return value
+
+
+def release_day() -> date:
+    return date(2026, 12, 13)
+
+
+def greetings() -> tuple[HelloOut, ...]:
+    return (HelloOut(eman="a", ega=-1), HelloOut(eman="b", ega=-2))
+
+
+class Color(StrEnum):
+    red = "red"
+
+
 def _make_namespaces() -> dict[str, tuple[Namespace, NamespaceEntry]]:
     ns = Namespace()
+    ns.register(echo, nsref="echo", tags=["api"])
+    ns.register(release_day, nsref="release_day", tags=["api"])
+    ns.register(greetings, nsref="greetings", tags=["api"])
     ns.register(hello, nsref="hello", tags=["api"])
     ns.register(pydantic_hello, nsref="pydantic_hello", tags=["api"])
     ns.register(reject, nsref="reject", tags=["api"])
@@ -126,6 +148,37 @@ class TestWoodglueClient(tornado.testing.AsyncHTTPTestCase):
         )
         assert isinstance(result, HelloOut)
         assert result.eman == "eoZ"
+
+    @tornado.testing.gen_test
+    async def test_nested_and_non_json_kwargs_serialized(self):
+        client = WoodglueClient(self.get_url(""))
+        zoe = HelloIn(name="Zoe", age=10)
+        sent = {
+            "models": [zoe],
+            "by_name": {"zoe": zoe},
+            "day": date(2026, 12, 13),
+            "at": datetime(2026, 12, 13, 9, 30),
+            "color": Color.red,
+        }
+        result = await client.call("test.echo", value=sent)
+        assert result == {
+            "models": [{"name": "Zoe", "age": 10}],
+            "by_name": {"zoe": {"name": "Zoe", "age": 10}},
+            "day": "2026-12-13",
+            "at": "2026-12-13T09:30:00",
+            "color": "red",
+        }
+
+    @tornado.testing.gen_test
+    async def test_date_result_serialized_as_iso(self):
+        client = WoodglueClient(self.get_url(""))
+        assert await client.call("test.release_day") == "2026-12-13"
+
+    @tornado.testing.gen_test
+    async def test_tuple_of_models_result_serialized_as_list(self):
+        client = WoodglueClient(self.get_url(""))
+        result = await client.call("test.greetings")
+        assert [(r["eman"], r["ega"]) for r in result] == [("a", -1), ("b", -2)]
 
 
 class TestWoodglueClientWithAuth(tornado.testing.AsyncHTTPTestCase):
