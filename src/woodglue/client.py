@@ -12,6 +12,10 @@ The bearer token is, in order: `token`; the admin token of a local server's
 so a process woodglue starts as a `command:` UI (which gets `WOODGLUE_URL` and
 `WOODGLUE_DATA_DIR`) builds a working client with no arguments; see
 `resolve_endpoint` for the order.
+
+A JSON-RPC error response raises `WoodglueRpcError`, or for a standard code the
+matching class from `woodglue.rpc_errors` (e.g. `NotFound`), which is also a
+`WoodglueRpcError`.
 """
 
 from __future__ import annotations
@@ -26,18 +30,8 @@ from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
-
-class WoodglueRpcError(Exception):
-    """
-    Raised when the server returns a JSON-RPC error response. `data` is the
-    error object's optional `data` member, or `None` when absent.
-    """
-
-    def __init__(self, code: int, message: str, data: Any | None = None):
-        self.code: int = code
-        self.message: str = message
-        self.data: Any | None = data
-        super().__init__(f"JSON-RPC error {code}: {message}")
+from woodglue.rpc_errors import WoodglueRpcError as WoodglueRpcError
+from woodglue.rpc_errors import client_error
 
 
 def _jsonable_params(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -247,7 +241,7 @@ class WoodglueClient:
 
         if "error" in data:
             err = data["error"]
-            raise WoodglueRpcError(err["code"], err["message"], err.get("data"))
+            raise client_error(err)
 
         result = data.get("result")
 

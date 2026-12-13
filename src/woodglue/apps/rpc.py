@@ -21,7 +21,9 @@ Every request runs as a `woodglue.access.Caller` (see `woodglue.apps.authn`):
 
 Errors raised by a node:
 
-- `RpcError` (or a subclass) reports an application error to the client:
+- `RpcError` (or a subclass, such as the standard ones in
+  `woodglue.rpc_errors`, which also lists every code) reports an
+  application error to the client:
   the response error object is `{"code": exc.code, "message": exc.message}`,
   plus `"data"` when `exc.data` is not `None` (serialized like results).
   It is logged at WARNING with the method name, code and message, without a
@@ -29,7 +31,8 @@ Errors raised by a node:
 - Opt-in is by subclassing only. Any other exception, even one with an
   integer `code` attribute (e.g. `urllib.error.HTTPError`), becomes
   `-32603 "Internal error"` with no message leaked to the client, and is
-  logged at ERROR with its traceback.
+  logged at ERROR with its traceback. So does a `WoodglueRpcError` a nested
+  client call raised.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-from typing import Any, overload
+from typing import Any
 
 import tornado.web
 from lythonic.compose.dag_provenance import initiated_by
@@ -47,66 +50,19 @@ from typing_extensions import override
 
 from woodglue.access import AccessDenied, Caller, current_caller, required_action
 from woodglue.apps.authn import AuthVia, authenticate, is_same_origin
+from woodglue.rpc_errors import FORBIDDEN as FORBIDDEN
+from woodglue.rpc_errors import INTERNAL_ERROR as INTERNAL_ERROR
+from woodglue.rpc_errors import INVALID_PARAMS as INVALID_PARAMS
+from woodglue.rpc_errors import INVALID_REQUEST as INVALID_REQUEST
+from woodglue.rpc_errors import METHOD_NOT_FOUND as METHOD_NOT_FOUND
+from woodglue.rpc_errors import PARSE_ERROR as PARSE_ERROR
+from woodglue.rpc_errors import UNAUTHORIZED as UNAUTHORIZED
+from woodglue.rpc_errors import RpcError as RpcError
+from woodglue.rpc_errors import WoodglueRpcError
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PREFIX = "system"
-
-# JSON-RPC 2.0 standard error codes
-PARSE_ERROR = -32700
-INVALID_REQUEST = -32600
-METHOD_NOT_FOUND = -32601
-INVALID_PARAMS = -32602
-INTERNAL_ERROR = -32603
-
-# Server-defined error codes
-UNAUTHORIZED = -32000
-FORBIDDEN = -32003
-
-
-class RpcError(Exception):
-    """
-    Application-level JSON-RPC error that a node may raise to report a
-    client-visible failure. `str(exc)` is the message.
-
-    Construct as `RpcError(code, message, data=None)`, or set `code` as a
-    class attribute on a subclass and construct it from just a message
-    (`data` is then keyword-only):
-
-    >>> class NotFound(RpcError):
-    ...     code = -32001
-    >>> e = NotFound("missing", data={"k": 1})
-    >>> (e.code, e.message, e.data, str(e))
-    (-32001, 'missing', {'k': 1}, 'missing')
-    >>> RpcError(-32010, "x").code
-    -32010
-    """
-
-    code: int
-    message: str
-    data: Any
-
-    @overload
-    def __init__(self, code: int, message: str, /, data: Any = None) -> None: ...
-    @overload
-    def __init__(self, message: str, /, *, data: Any = None) -> None: ...
-    def __init__(
-        self, code_or_message: int | str, message: str | None = None, /, data: Any = None
-    ) -> None:
-        if isinstance(code_or_message, str):
-            if message is not None:
-                raise TypeError("RpcError(message, ...) takes `data` only as a keyword")
-            class_code = getattr(type(self), "code", None)
-            if not isinstance(class_code, int):
-                raise TypeError(f"{type(self).__name__} has no class-level `code`; pass one")
-            message = code_or_message
-        else:
-            if message is None:
-                raise TypeError("RpcError(code, message) requires a message")
-            self.code = code_or_message
-        self.message = message
-        self.data = data
-        super().__init__(message)
 
 
 def _error_response(
@@ -304,6 +260,11 @@ class JsonRpcHandler(tornado.web.RequestHandler):
         except AccessDenied as exc:
             logger.warning("Access denied calling %s: %s", method, exc)
             self.write(_error_response(FORBIDDEN, str(exc), request_id))
+            return
+        except WoodglueRpcError:
+            # An error from a nested client call; its code is not the caller's.
+            logger.exception("Internal error calling %s", method)
+            self.write(_error_response(INTERNAL_ERROR, "Internal error", request_id))
             return
         except RpcError as exc:
             # Expected, client-caused failure: no traceback.

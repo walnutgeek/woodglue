@@ -231,6 +231,12 @@ def raises_with_data(with_data: bool) -> str:
     raise RpcError(-32010, "x", data={"k": 1} if with_data else None)
 
 
+def raises_nested_client_error() -> str:
+    from woodglue.rpc_errors import client_error
+
+    raise client_error({"code": -32000, "message": "upstream token rejected"})
+
+
 def raises_secret() -> str:
     raise ValueError("secret")
 
@@ -249,7 +255,13 @@ def raises_coded() -> str:
 
 def _make_error_namespace() -> Namespace:
     ns = Namespace()
-    for fn in (raises_subclass, raises_with_data, raises_secret, raises_coded):
+    for fn in (
+        raises_subclass,
+        raises_with_data,
+        raises_nested_client_error,
+        raises_secret,
+        raises_coded,
+    ):
         ns.register(fn, nsref=fn.__name__, tags=["api"])
     return ns
 
@@ -289,6 +301,14 @@ class TestRpcErrors(tornado.testing.AsyncHTTPTestCase):
         assert b"secret" not in resp.body
         assert json.loads(resp.body)["error"] == {"code": -32603, "message": "Internal error"}
         assert logs.records[0].exc_info is not None
+
+    def test_nested_client_error_is_internal_error(self):
+        with self.assertLogs("woodglue.apps.rpc", level="ERROR"):
+            resp = self.fetch(
+                "/rpc", method="POST", body=_rpc_body("err.raises_nested_client_error", {})
+            )
+        assert b"upstream" not in resp.body
+        assert json.loads(resp.body)["error"] == {"code": -32603, "message": "Internal error"}
 
     def test_exception_with_int_code_attr_is_internal_error(self):
         with self.assertLogs("woodglue.apps.rpc", level="ERROR"):
