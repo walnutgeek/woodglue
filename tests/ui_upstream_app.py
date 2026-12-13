@@ -48,7 +48,8 @@ class WhoAmI(tornado.web.RequestHandler):
     async def get(self) -> None:
         from woodglue.client import WoodglueClient
 
-        self.write(await WoodglueClient.from_env().call("system.whoami"))
+        me = await WoodglueClient.from_env().call("system.whoami")
+        self.write(me.model_dump(mode="json"))
 
 
 class Crash(tornado.web.RequestHandler):

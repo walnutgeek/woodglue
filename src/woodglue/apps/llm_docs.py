@@ -17,12 +17,13 @@ from typing import Any
 import tornado.web
 from lythonic.compose import Method
 from lythonic.compose.namespace import Namespace, NamespaceNode
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import override
 
 from woodglue.access import Action, Caller, required_action
 from woodglue.apps.authn import authenticate
 from woodglue.config import NamespaceEntry
+from woodglue.type_ref import format_type_ref
 
 
 def walk_namespace(ns: Namespace) -> list[tuple[str, NamespaceNode]]:
@@ -249,8 +250,14 @@ def generate_method_markdown(prefix: str, method_name: str, node: NamespaceNode)
 def _python_type_to_schema(annotation: Any) -> dict[str, Any]:
     """Map a Python type annotation to a JSON Schema fragment.
 
-    For BaseModel types, includes an `x-global-ref` vendor extension
-    with the fully qualified module path for smart client deserialization.
+    Annotations that involve importable classes (a `BaseModel`, `list[Model]`,
+    `Model | None`, ...) get an `x-global-ref` vendor extension holding their
+    `woodglue.type_ref` reference for smart client deserialization; for a single
+    class that is its `module:QualName`.
+
+    Each fragment is self-contained: nested models live in its own `$defs`,
+    as pydantic emits them, rather than in shared `components`. An annotation
+    pydantic cannot describe gets the unconstrained schema `{}`.
     """
     if annotation is None or annotation is inspect.Parameter.empty:
         return {"type": "string"}
@@ -262,11 +269,14 @@ def _python_type_to_schema(annotation: Any) -> dict[str, Any]:
         return {"type": "string"}
     if annotation is bool:
         return {"type": "boolean"}
-    if _is_basemodel(annotation):
-        schema = annotation.model_json_schema()
-        schema["x-global-ref"] = f"{annotation.__module__}:{annotation.__qualname__}"
-        return schema
-    return {"type": "string"}
+    try:
+        schema = TypeAdapter(annotation).json_schema()
+    except Exception:
+        return {}
+    gref = format_type_ref(annotation)
+    if gref is not None:
+        schema["x-global-ref"] = gref
+    return schema
 
 
 def _json_safe_default(value: Any) -> Any:

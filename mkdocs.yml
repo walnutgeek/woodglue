@@ -75,6 +75,7 @@ nav:
       - woodglue.caddy: reference/caddy.md
       - woodglue.client: reference/client.md
       - woodglue.rpc_errors: reference/rpc-errors.md
+      - woodglue.type_ref: reference/type-ref.md
       - woodglue.ui_support: reference/ui-support.md
       - woodglue.cli: reference/cli.md
       - woodglue.cli_login: reference/cli-login.md
