@@ -1,5 +1,7 @@
 """Tests for woodglue.apps.llm_docs generation."""
 
+from typing import Any
+
 from lythonic.compose.namespace import Namespace
 from pydantic import BaseModel
 
@@ -147,3 +149,77 @@ def test_openapi_x_global_ref():
     add_op = spec["paths"]["/rpc/math.simple_add"]["post"]
     add_resp = add_op["responses"]["200"]["content"]["application/json"]["schema"]
     assert "x-global-ref" not in add_resp
+
+
+def list_items(prefix: str) -> list[ItemOut]:
+    return [ItemOut(label=prefix, total=1)]
+
+
+def maybe_item(key: str) -> ItemOut | None:
+    return None if key else ItemOut(label=key, total=0)
+
+
+def items_by_key(inputs: list[ItemIn], tags: dict[str, int]) -> dict[str, ItemOut]:
+    return {i.name: ItemOut(label=i.name, total=i.count + len(tags)) for i in inputs}
+
+
+def _composite_spec() -> dict[str, Any]:
+    ns = Namespace()
+    for fn in (list_items, maybe_item, items_by_key):
+        ns.register(fn, nsref=fn.__name__, tags=["api"])
+    index = build_method_index({"c": (ns, NamespaceEntry(gref="dummy"))})
+    return generate_openapi_spec(index)
+
+
+def _op(spec: dict[str, Any], name: str) -> dict[str, Any]:
+    return spec["paths"][f"/rpc/c.{name}"]["post"]
+
+
+def _response_schema(spec: dict[str, Any], name: str) -> dict[str, Any]:
+    return _op(spec, name)["responses"]["200"]["content"]["application/json"]["schema"]
+
+
+def _deref(fragment: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    """Follow a `#/$defs/...` reference within the self-contained `fragment`."""
+    ref = schema.get("$ref")
+    if ref is None:
+        return schema
+    assert ref.startswith("#/$defs/")
+    return fragment["$defs"][ref.removeprefix("#/$defs/")]
+
+
+def test_openapi_list_of_models_return():
+    spec = _composite_spec()
+    schema = _response_schema(spec, "list_items")
+    assert schema["type"] == "array"
+    item = _deref(schema, schema["items"])
+    assert set(item["properties"]) == {"label", "total"}
+    assert schema["x-global-ref"].startswith("list[")
+    assert schema["x-global-ref"].endswith(":ItemOut]")
+
+
+def test_openapi_optional_and_dict_of_models_return():
+    spec = _composite_spec()
+    maybe = _response_schema(spec, "maybe_item")
+    assert maybe["x-global-ref"].endswith(":ItemOut | None")
+    variants = [_deref(maybe, s) for s in maybe["anyOf"]]
+    assert {"type": "null"} in variants
+    assert any(set(v.get("properties", {})) == {"label", "total"} for v in variants)
+
+    by_key = _response_schema(spec, "items_by_key")
+    assert by_key["type"] == "object"
+    assert set(_deref(by_key, by_key["additionalProperties"])["properties"]) == {"label", "total"}
+    assert by_key["x-global-ref"].startswith("dict[str, ")
+
+
+def test_openapi_non_primitive_params():
+    spec = _composite_spec()
+    props = _op(spec, "items_by_key")["requestBody"]["content"]["application/json"]["schema"][
+        "properties"
+    ]
+    inputs = props["inputs"]
+    assert inputs["type"] == "array"
+    assert set(_deref(inputs, inputs["items"])["properties"]) == {"name", "count"}
+    assert inputs["x-global-ref"].endswith(":ItemIn]")
+    # Builtin-only composites get a real schema but need no reference.
+    assert props["tags"] == {"type": "object", "additionalProperties": {"type": "integer"}}

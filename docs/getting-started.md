@@ -121,6 +121,8 @@ from pathlib import Path
 from woodglue.client import WoodglueClient
 
 client = WoodglueClient("http://127.0.0.1:5321", data_dir=Path("data"))
+# Optional: the first call loads the spec anyway; strict=True fails early
+# when a result type is not importable here.
 await client.load_spec(strict=True)
 result = await client.call("myapp.greet", input={"name": "World"})
 # result is GreetOut(message="Hello, World!")

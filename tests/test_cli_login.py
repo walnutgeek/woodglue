@@ -228,7 +228,7 @@ class TestCliFlow(CliLoginTestCase):
                 assert (Path(self._tmp.name) / "credentials.json").stat().st_mode & 0o077 == 0
 
             me = await WoodglueClient(server).call("system.whoami")
-            assert me["name"] == "dev"
+            assert me.name == "dev"
 
             await loop.run_in_executor(None, lambda: logout(server))
             assert server not in load_credentials()

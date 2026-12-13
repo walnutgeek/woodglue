@@ -74,6 +74,7 @@ nav:
       - woodglue.auth_store: reference/auth-store.md
       - woodglue.caddy: reference/caddy.md
       - woodglue.client: reference/client.md
+      - woodglue.type_ref: reference/type-ref.md
       - woodglue.ui_support: reference/ui-support.md
       - woodglue.cli: reference/cli.md
       - woodglue.cli_login: reference/cli-login.md
