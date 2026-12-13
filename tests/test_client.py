@@ -90,6 +90,11 @@ class TestWoodglueClient(tornado.testing.AsyncHTTPTestCase):
         assert result == 5
 
     @tornado.testing.gen_test
+    async def test_namespace_view(self):
+        client = WoodglueClient(self.get_url(""))
+        assert await client.ns("test").call("hello", name="World") == 5
+
+    @tornado.testing.gen_test
     async def test_call_loads_spec_lazily(self):
         """Without an explicit `load_spec()`, the first call loads it and types the result."""
         client = WoodglueClient(self.get_url(""))

@@ -1,7 +1,22 @@
 """
-Async JSON-RPC 2.0 client for woodglue servers.
+JSON-RPC 2.0 clients for woodglue servers.
 
-`WoodglueClient` makes typed RPC calls. Uses Tornado's `AsyncHTTPClient`.
+`WoodglueClient` makes typed async RPC calls. Uses Tornado's `AsyncHTTPClient`.
+`SyncWoodglueClient` makes the same calls blocking, and works whether or not
+the calling thread runs an event loop, so it suits scripts and Jupyter
+notebooks alike:
+
+```
+from woodglue.client import SyncWoodglueClient
+
+with SyncWoodglueClient.from_env() as client:
+    client.call("reports.daily_totals", day="2026-10-01")
+    reports = client.ns("reports")
+    reports.call("daily_totals", day="2026-10-02")
+```
+
+A method is named `<namespace>.<name>`; `ns(namespace)` on either client
+returns a `NamespaceClient` that takes the short name.
 
 Results are validated with a `TypeAdapter`, so a method returning a model,
 `list[Model]`, `Model | None`, `dict[str, Model]` or a union of models comes
@@ -33,18 +48,27 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable
+import threading
+import weakref
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Generic, ParamSpec, Protocol, TypeVar
 
 from pydantic_core import to_jsonable_python
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
+from tornado.ioloop import IOLoop
 
 from woodglue.rpc_errors import WoodglueRpcError as WoodglueRpcError
 from woodglue.rpc_errors import client_error
 from woodglue.type_ref import parse_type_ref, type_adapter
 
 logger = logging.getLogger(__name__)
+
+P = ParamSpec("P")
+T = TypeVar("T")
+R = TypeVar("R")
+R_co = TypeVar("R_co", covariant=True)
 
 
 def _jsonable_params(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -124,6 +148,40 @@ def resolve_endpoint(
     return url, token
 
 
+class _Caller(Protocol[R_co]):
+    def call(
+        self,
+        method: str,
+        *,
+        return_type: Any = None,
+        resolver: Callable[[str], type | None] | None = None,
+        **kwargs: Any,
+    ) -> R_co: ...
+
+
+class NamespaceClient(Generic[R]):
+    """
+    A client's view of one namespace: `call(name, ...)` calls `<namespace>.<name>`.
+    Returned by `ns()` of either client; `call` is awaitable for `WoodglueClient`.
+    """
+
+    def __init__(self, client: _Caller[R], namespace: str):
+        self.client: _Caller[R] = client
+        self.namespace: str = namespace
+
+    def call(
+        self,
+        method: str,
+        *,
+        return_type: Any = None,
+        resolver: Callable[[str], type | None] | None = None,
+        **kwargs: Any,
+    ) -> R:
+        return self.client.call(
+            f"{self.namespace}.{method}", return_type=return_type, resolver=resolver, **kwargs
+        )
+
+
 class WoodglueClient:
     """
     Async client for woodglue JSON-RPC servers.
@@ -170,6 +228,10 @@ class WoodglueClient:
         """
         base_url, resolved_token = resolve_endpoint(url, token, data_dir=data_dir)
         return cls(base_url, token=resolved_token)
+
+    def ns(self, namespace: str) -> NamespaceClient[Coroutine[Any, Any, Any]]:
+        """A view calling methods of `namespace` by their short names."""
+        return NamespaceClient(self, namespace)
 
     async def load_spec(self, strict: bool = False) -> None:
         """
@@ -273,6 +335,118 @@ class WoodglueClient:
         if resolved_type is None:
             return result
         return type_adapter(resolved_type).validate_python(result)
+
+
+async def _make_client(base_url: str, token: str | None, data_dir: Path | None) -> WoodglueClient:
+    return WoodglueClient(base_url, token=token, data_dir=data_dir)
+
+
+def _serve(ioloop: IOLoop) -> None:
+    ioloop.start()
+    ioloop.close(all_fds=True)
+
+
+def _stop(ioloop: IOLoop) -> None:
+    # `AsyncHTTPClient()` is a per-IOLoop singleton; this loop is private, so
+    # closing it here cannot affect anyone else's client.
+    AsyncHTTPClient().close()
+    ioloop.stop()
+
+
+class SyncWoodglueClient:
+    """
+    Blocking client for woodglue JSON-RPC servers, usable from plain scripts and
+    from code that already runs an event loop, such as a Jupyter notebook:
+
+    ```
+    from woodglue.client import SyncWoodglueClient
+
+    client = SyncWoodglueClient.from_env()  # or SyncWoodglueClient(url, token=...)
+    client.call("cointoss.search", query="NVDA")
+    client.ns("cointoss").call("search", query="NVDA")  # the same call
+    client.close()
+    ```
+
+    It owns a `WoodglueClient` living on a private event loop in a daemon thread,
+    so calls do not touch the caller's loop, and the lazily loaded spec is reused
+    across calls. Arguments, return types and errors behave as in
+    `WoodglueClient.call`. Use it as a context manager or call `close()`; an
+    unclosed client stops its thread when garbage collected or at exit.
+    """
+
+    def __init__(self, base_url: str, *, token: str | None = None, data_dir: Path | None = None):
+        self._ioloop: IOLoop = IOLoop(make_current=False)
+        self._loop: asyncio.AbstractEventLoop = self._ioloop.asyncio_loop  # pyright: ignore[reportAttributeAccessIssue]
+        self._thread: threading.Thread = threading.Thread(
+            target=_serve, args=(self._ioloop,), name="woodglue-client", daemon=True
+        )
+        self._thread.start()
+        self._finalizer: weakref.finalize[Any, Any] = weakref.finalize(
+            self, self._ioloop.add_callback, _stop, self._ioloop
+        )
+        try:
+            self._client: WoodglueClient = self._run(_make_client, base_url, token, data_dir)
+        except BaseException:
+            self.close()
+            raise
+
+    @classmethod
+    def from_env(
+        cls, url: str | None = None, token: str | None = None, *, data_dir: Path | None = None
+    ) -> SyncWoodglueClient:
+        """A client resolved as by `WoodglueClient.from_env` (see `resolve_endpoint`)."""
+        base_url, resolved_token = resolve_endpoint(url, token, data_dir=data_dir)
+        return cls(base_url, token=resolved_token)
+
+    def _run(self, fn: Callable[P, Coroutine[Any, Any, T]], *args: P.args, **kwargs: P.kwargs) -> T:
+        if not self._finalizer.alive:
+            raise RuntimeError("SyncWoodglueClient is closed")
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("SyncWoodglueClient cannot be called from its own loop")
+        future = asyncio.run_coroutine_threadsafe(fn(*args, **kwargs), self._loop)
+        try:
+            return future.result()
+        except KeyboardInterrupt:
+            future.cancel()
+            raise
+
+    def call(
+        self,
+        method: str,
+        *,
+        return_type: Any = None,
+        resolver: Callable[[str], type | None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Blocking `WoodglueClient.call`."""
+        return self._run(
+            self._client.call, method, return_type=return_type, resolver=resolver, **kwargs
+        )
+
+    def ns(self, namespace: str) -> NamespaceClient[Any]:
+        """A view calling methods of `namespace` by their short names."""
+        return NamespaceClient(self, namespace)
+
+    def load_spec(self, strict: bool = False) -> None:
+        """Blocking `WoodglueClient.load_spec`."""
+        self._run(self._client.load_spec, strict)
+
+    def close(self) -> None:
+        """Stop the background loop and its HTTP client. Idempotent."""
+        self._finalizer()
+        if threading.current_thread() is not self._thread:
+            self._thread.join()
+
+    def __enter__(self) -> SyncWoodglueClient:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 def return_type_refs(spec: dict[str, Any]) -> dict[str, str]:

@@ -1,6 +1,6 @@
 # woodglue.client
 
-Async JSON-RPC 2.0 client with typed responses.
+Async and blocking JSON-RPC 2.0 clients with typed responses.
 
 ::: woodglue.client
     options:
