@@ -14,9 +14,10 @@ from lythonic.compose.namespace import Namespace, NsNodeConfig
 from typing_extensions import override
 
 from woodglue.apps.server import create_app
-from woodglue.client import WoodglueClient, WoodglueRpcError
+from woodglue.client import WoodglueClient
 from woodglue.config import AuthConfig, NamespaceEntry, WoodglueConfig
 from woodglue.hello import HelloOut
+from woodglue.rpc_errors import WoodglueRpcError
 
 PUB_NS_YAML = """\
 namespace:

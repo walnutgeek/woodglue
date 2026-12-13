@@ -22,20 +22,20 @@ Results are validated with a `TypeAdapter`, so a method returning a model,
 `list[Model]`, `Model | None`, `dict[str, Model]` or a union of models comes
 back typed. The type is the explicit `return_type`, or else the `x-global-ref`
 type reference (see `woodglue.type_ref`) that the server's OpenAPI spec
-publishes for the method's result. The spec is fetched once, lazily, by the
-first `call` that needs it; if that fetch fails (no docs access, an older
-server, a network error) or a reference names a class not importable here,
-results come back as raw JSON. Call `load_spec(strict=True)` up front to fail
-early instead.
+publishes for the method's result. The spec is fetched lazily by the first
+`call` that needs it and then reused. If that fetch fails (no docs access, an
+older server, a network error), results come back as raw JSON, and a call
+30 seconds or more later tries the fetch again. A reference naming a class not
+importable here also gives raw JSON. Call `load_spec(strict=True)` up front to
+fail early instead.
 
-The bearer token is, in order: `token`; the admin token of a local server's
-`data_dir`; or the token `wgl login` stored for `base_url`
-(see `woodglue.cli_login`).
+The constructor's bearer token is chosen by `resolve_token`: `token`, else the
+admin token of a local server's `data_dir`, else the token `wgl login` stored
+for `base_url` (see `woodglue.cli_login`).
 
-`WoodglueClient.from_env()` also finds the URL and token in the environment,
-so a process woodglue starts as a `command:` UI (which gets `WOODGLUE_URL` and
-`WOODGLUE_DATA_DIR`) builds a working client with no arguments; see
-`resolve_endpoint` for the order.
+`from_env()` on either client also reads the environment, so a Process-backed
+UI (whose process gets `WOODGLUE_URL` and `WOODGLUE_DATA_DIR`) builds a working
+client with no arguments; `resolve_endpoint` documents the order.
 
 A JSON-RPC error response raises `WoodglueRpcError`, or for a standard code the
 matching class from `woodglue.rpc_errors` (e.g. `NotFound`), which is also a
@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import threading
+import time
 import weakref
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -59,7 +60,6 @@ from pydantic_core import to_jsonable_python
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.ioloop import IOLoop
 
-from woodglue.rpc_errors import WoodglueRpcError as WoodglueRpcError
 from woodglue.rpc_errors import client_error
 from woodglue.type_ref import parse_type_ref, type_adapter
 
@@ -71,27 +71,28 @@ R = TypeVar("R")
 R_co = TypeVar("R_co", covariant=True)
 
 
-def _jsonable_params(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """
-    Convert call kwargs to JSON-compatible values, recursing into containers
-    and dumping models in mode `json`.
-
-    >>> from datetime import date
-    >>> _jsonable_params({"days": (date(2026, 1, 2),), "n": 1})
-    {'days': ['2026-01-02'], 'n': 1}
-    """
-    return to_jsonable_python(kwargs)
+_SPEC_RETRY_SECONDS = 30.0
+"""How long after a failed lazy spec fetch before a call tries again."""
 
 
 def _local_admin_token(auth_db: Path) -> str | None:
-    """The admin token of a local server, if it has exactly one."""
+    """
+    The admin token of a local server, or `None` if it has no auth database or
+    no admin token. Raises `ValueError` if it has several, rather than guess
+    which one is meant or quietly fall through to another identity.
+    """
     if not auth_db.exists():
         return None
     from woodglue.access import resolve_roles
     from woodglue.auth_store import AuthStore
 
     tokens = AuthStore(auth_db, resolve_roles({})).admin_tokens()
-    return tokens[0] if len(tokens) == 1 else None
+    if len(tokens) > 1:
+        raise ValueError(
+            f"{len(tokens)} admin tokens in {auth_db}; pass a token or set WOODGLUE_TOKEN, "
+            + "or run `wgl token --new` to replace them with one"
+        )
+    return tokens[0] if tokens else None
 
 
 def _local_server(data_dir: Path) -> tuple[str | None, Path]:
@@ -113,39 +114,51 @@ def _local_server(data_dir: Path) -> tuple[str | None, Path]:
     )
 
 
+def resolve_token(
+    url: str, token: str | None = None, *, data_dir: Path | None = None
+) -> str | None:
+    """
+    The bearer token for `url`: `token`, else the admin token of the server in
+    `data_dir` (its auth database as `woodglue.yaml` configures it), else the
+    token `wgl login` stored for `url`, else `None`. Reads no environment.
+
+    Raises `ValueError` if the data dir's server has several admin tokens.
+    """
+    if token:
+        return token
+    if data_dir is not None:
+        _url, auth_db = _local_server(data_dir)
+        if (admin := _local_admin_token(auth_db)) is not None:
+            return admin
+    from woodglue.cli_login import stored_token
+
+    return stored_token(url)
+
+
 def resolve_endpoint(
     url: str | None = None, token: str | None = None, *, data_dir: Path | None = None
 ) -> tuple[str, str | None]:
     """
-    The `(url, token)` a client should use, taking each from the first source
-    that has it.
+    The `(url, token)` that `from_env()` of either client uses, taking each
+    from the first source that has it.
 
     The data dir is `data_dir`, else `$WOODGLUE_DATA_DIR`, else none.
     The URL is `url`, else `$WOODGLUE_URL`, else the loopback address from the
     data dir's `woodglue.yaml` host and port. Raises `ValueError` if none gives one.
-    The token is `token`, else `$WOODGLUE_TOKEN`, else the admin token of the data
-    dir's server (if it has exactly one), else the token `wgl login` stored for
-    the URL, else `None`.
+    The token is `token`, else `$WOODGLUE_TOKEN`, else as `resolve_token` finds
+    it from the data dir and the URL.
     """
     if data_dir is None and (env_data_dir := os.environ.get("WOODGLUE_DATA_DIR")):
         data_dir = Path(env_data_dir)
-    local_url, auth_db = _local_server(data_dir) if data_dir is not None else (None, None)
 
-    url = url or os.environ.get("WOODGLUE_URL") or local_url
+    if not url and not (url := os.environ.get("WOODGLUE_URL")) and data_dir is not None:
+        url, _auth_db = _local_server(data_dir)
     if not url:
         raise ValueError(
             "No woodglue URL: pass one, set WOODGLUE_URL, or give a data dir with a woodglue.yaml"
         )
     url = url.rstrip("/")
-
-    token = token or os.environ.get("WOODGLUE_TOKEN") or None
-    if token is None and auth_db is not None:
-        token = _local_admin_token(auth_db)
-    if token is None:
-        from woodglue.cli_login import stored_token
-
-        token = stored_token(url)
-    return url, token
+    return url, resolve_token(url, token or os.environ.get("WOODGLUE_TOKEN"), data_dir=data_dir)
 
 
 class _Caller(Protocol[R_co]):
@@ -204,15 +217,9 @@ class WoodglueClient:
         self._request_id: int = 0
         self._return_types: dict[str, Any] = {}
         self._return_grefs: dict[str, str] = {}
-        if token is not None:
-            self._token: str | None = token
-        elif data_dir is not None:
-            self._token = _local_admin_token(data_dir / "auth.db")
-        else:
-            from woodglue.cli_login import stored_token
-
-            self._token = stored_token(base_url)
+        self._token: str | None = resolve_token(self._base_url, token, data_dir=data_dir)
         self._spec_loaded: bool = False
+        self._spec_retry_at: float = 0.0
         self._spec_lock: asyncio.Lock = asyncio.Lock()
 
     @classmethod
@@ -220,11 +227,8 @@ class WoodglueClient:
         cls, url: str | None = None, token: str | None = None, *, data_dir: Path | None = None
     ) -> WoodglueClient:
         """
-        A client whose URL and token come from, in order: the arguments;
-        `$WOODGLUE_URL` and `$WOODGLUE_TOKEN`; for the token, the admin token of
-        the data dir (`data_dir` or `$WOODGLUE_DATA_DIR`), then the token
-        `wgl login` stored for the URL; for the URL, the data dir's
-        `woodglue.yaml` host and port. See `resolve_endpoint`.
+        A client for the URL and token `resolve_endpoint` finds in the arguments,
+        the environment, the data dir and stored logins.
         """
         base_url, resolved_token = resolve_endpoint(url, token, data_dir=data_dir)
         return cls(base_url, token=resolved_token)
@@ -247,7 +251,7 @@ class WoodglueClient:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         resp = await self._http.fetch(f"{self._base_url}/docs/openapi.json", headers=headers)
-        grefs = return_type_refs(json.loads(resp.body))
+        grefs = _return_type_refs(json.loads(resp.body))
 
         return_types: dict[str, Any] = {}
         for op_id, gref_str in grefs.items():
@@ -265,19 +269,20 @@ class WoodglueClient:
     async def _ensure_spec(self) -> None:
         """
         Load the spec on first need. The lock keeps concurrent first calls from
-        fetching it twice. A failed fetch is logged and not retried, so calls
-        keep returning raw JSON rather than paying for a doomed fetch each time.
+        fetching it twice. A failed fetch is logged and retried only after
+        `_SPEC_RETRY_SECONDS`, so calls in between return raw JSON rather than
+        each paying for a fetch that likely fails again.
         """
-        if self._spec_loaded:
+        if self._spec_loaded or time.monotonic() < self._spec_retry_at:
             return
         async with self._spec_lock:
-            if self._spec_loaded:
+            if self._spec_loaded or time.monotonic() < self._spec_retry_at:
                 return
             try:
                 await self.load_spec()
             except Exception as exc:
                 logger.warning("Cannot load OpenAPI spec from %s: %s", self._base_url, exc)
-                self._spec_loaded = True
+                self._spec_retry_at = time.monotonic() + _SPEC_RETRY_SECONDS
 
     async def call(
         self,
@@ -295,13 +300,11 @@ class WoodglueClient:
         """
         self._request_id += 1
 
-        params = _jsonable_params(kwargs)
-
         body = json.dumps(
             {
                 "jsonrpc": "2.0",
                 "method": method,
-                "params": params,
+                "params": to_jsonable_python(kwargs),
                 "id": self._request_id,
             }
         )
@@ -328,7 +331,7 @@ class WoodglueClient:
         resolved_type = return_type
         if resolved_type is None:
             await self._ensure_spec()
-            resolved_type = resolve_return_type(
+            resolved_type = _resolve_return_type(
                 self._return_grefs.get(method), self._return_types.get(method), resolver
             )
 
@@ -338,6 +341,8 @@ class WoodglueClient:
 
 
 async def _make_client(base_url: str, token: str | None, data_dir: Path | None) -> WoodglueClient:
+    # Run on the private loop: tornado's `AsyncHTTPClient()` binds to the loop
+    # current when it is created, so it must be made inside the loop it serves.
     return WoodglueClient(base_url, token=token, data_dir=data_dir)
 
 
@@ -394,7 +399,7 @@ class SyncWoodglueClient:
     def from_env(
         cls, url: str | None = None, token: str | None = None, *, data_dir: Path | None = None
     ) -> SyncWoodglueClient:
-        """A client resolved as by `WoodglueClient.from_env` (see `resolve_endpoint`)."""
+        """A client for the URL and token `resolve_endpoint` finds, as `WoodglueClient.from_env`."""
         base_url, resolved_token = resolve_endpoint(url, token, data_dir=data_dir)
         return cls(base_url, token=resolved_token)
 
@@ -449,7 +454,7 @@ class SyncWoodglueClient:
         self.close()
 
 
-def return_type_refs(spec: dict[str, Any]) -> dict[str, str]:
+def _return_type_refs(spec: dict[str, Any]) -> dict[str, str]:
     """`{operationId: x-global-ref}` for each operation whose result schema has one."""
     refs: dict[str, str] = {}
     for path_item in spec.get("paths", {}).values():
@@ -468,7 +473,7 @@ def return_type_refs(spec: dict[str, Any]) -> dict[str, str]:
     return refs
 
 
-def resolve_return_type(
+def _resolve_return_type(
     gref_str: str | None,
     imported: Any | None,
     resolver: Callable[[str], type | None] | None,

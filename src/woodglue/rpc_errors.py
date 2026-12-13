@@ -10,15 +10,19 @@ Error codes woodglue uses:
 | `-32700` | `ParseError`     | Request body is not valid JSON                  |
 | `-32600` | `InvalidRequest` | Not a JSON-RPC 2.0 request (or a batch)         |
 | `-32601` | `MethodNotFound` | No such method, or its namespace is not visible |
-| `-32602` | `BadRequest`     | Invalid parameters                              |
+| `-32602` | `InvalidParams`  | Invalid parameters                              |
 | `-32603` | `InternalError`  | Unexpected server failure; details not leaked   |
 | `-32000` | `Unauthorized`   | No valid credential                             |
 | `-32001` | `NotFound`       | A requested entity does not exist               |
 | `-32003` | `Forbidden`      | The Caller lacks a Grant, or cross-site request |
 | `-32004` | `Conflict`       | The request conflicts with current state        |
 
+Each class has a constant of the same name for its code (`InvalidParams` and
+`INVALID_PARAMS`). The JSON-RPC 2.0 reserved codes keep the names the spec
+gives them; woodglue's own codes are named for what they mean.
+
 A node reports an application error by raising `RpcError` or a subclass
-(see `woodglue.apps.rpc`). Apps reuse these classes or subclass them, e.g.
+(see `woodglue.apps.rpc` for how the server reports it). Apps reuse these classes or subclass them, e.g.
 `class TickerNotFound(NotFound)`; a subclass keeps its parent's code unless it
 sets its own.
 
@@ -115,7 +119,7 @@ class MethodNotFound(RpcError):
     code: int = METHOD_NOT_FOUND
 
 
-class BadRequest(RpcError):
+class InvalidParams(RpcError):
     code: int = INVALID_PARAMS
 
 
@@ -145,7 +149,7 @@ STANDARD_ERRORS: dict[int, type[RpcError]] = {
         ParseError,
         InvalidRequest,
         MethodNotFound,
-        BadRequest,
+        InvalidParams,
         InternalError,
         Unauthorized,
         NotFound,

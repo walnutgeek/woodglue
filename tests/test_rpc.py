@@ -9,10 +9,10 @@ from lythonic.compose.namespace import Namespace
 from pydantic import BaseModel as PydanticBaseModel
 from typing_extensions import override
 
-from woodglue.apps.rpc import RpcError
 from woodglue.apps.server import create_app
 from woodglue.config import NamespaceEntry
 from woodglue.hello import pydantic_hello
+from woodglue.rpc_errors import RpcError
 
 
 class Inner(PydanticBaseModel):

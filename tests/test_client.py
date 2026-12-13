@@ -7,6 +7,7 @@ from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import tornado.testing
 import tornado.web
@@ -15,12 +16,12 @@ from pydantic import BaseModel
 from typing_extensions import override
 
 from woodglue.access import resolve_roles
-from woodglue.apps.rpc import RpcError
 from woodglue.apps.server import create_app
 from woodglue.auth_store import AuthStore
-from woodglue.client import WoodglueClient, WoodglueRpcError
+from woodglue.client import WoodglueClient
 from woodglue.config import AuthConfig, NamespaceEntry, WoodglueConfig, WoodglueStorageConfig
 from woodglue.hello import HelloIn, HelloOut, hello, pydantic_hello
+from woodglue.rpc_errors import RpcError, WoodglueRpcError
 
 
 def reject(reason: str) -> str:
@@ -391,6 +392,18 @@ class TestWoodglueClientSpecEdgeCases(tornado.testing.AsyncHTTPTestCase):
         assert await client.call("stub.items") == _STUB_RESULT
         # A failed lazy load is not retried on every call.
         assert len(self.spec_fetches) == 1
+
+    @tornado.testing.gen_test
+    async def test_failed_spec_fetch_retried_later(self):
+        client = WoodglueClient(self.get_url(""), token="t")
+        with patch("woodglue.client._SPEC_RETRY_SECONDS", 0.0):
+            assert await client.call("stub.items") == _STUB_RESULT
+            self._set_spec(_stub_spec("list[woodglue.hello:HelloOut]"))
+            result = await client.call("stub.items")
+        assert isinstance(result[0], HelloOut)
+        assert len(self.spec_fetches) == 2
+        await client.call("stub.items")
+        assert len(self.spec_fetches) == 2
 
     @tornado.testing.gen_test
     async def test_unimportable_ref_returns_raw_json(self):

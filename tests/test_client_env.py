@@ -1,4 +1,4 @@
-"""Tests for `woodglue.client.resolve_endpoint`: where a client finds its URL and token."""
+"""Tests for `woodglue.client.resolve_endpoint` and `resolve_token`: where a client finds its URL and token."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ from textwrap import dedent
 import pytest
 
 from woodglue.access import resolve_roles
-from woodglue.auth_store import AuthStore
+from woodglue.auth_store import ADMIN_USER_ID, AuthStore
 from woodglue.cli_login import StoredToken, _save_credentials  # pyright: ignore[reportPrivateUsage]
-from woodglue.client import resolve_endpoint
+from woodglue.client import WoodglueClient, resolve_endpoint, resolve_token
 
 
 @pytest.fixture(autouse=True)
@@ -86,3 +86,30 @@ def test_stored_login_token_is_last_resort(monkeypatch: pytest.MonkeyPatch) -> N
 def test_no_url_anywhere_raises() -> None:
     with pytest.raises(ValueError, match="WOODGLUE_URL"):
         resolve_endpoint()
+
+
+def test_several_admin_tokens_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    data_dir, _admin = make_data_dir(tmp_path)
+    AuthStore(data_dir / "auth.db", resolve_roles({})).create_token(ADMIN_USER_ID, "second")
+    monkeypatch.setenv("WOODGLUE_URL", "http://127.0.0.1:9000")
+    monkeypatch.setenv("WOODGLUE_DATA_DIR", str(data_dir))
+    with pytest.raises(ValueError, match=r"2 admin tokens.*auth\.db.*WOODGLUE_TOKEN"):
+        resolve_endpoint()
+    # An explicit token never looks at the data dir.
+    assert resolve_endpoint(token="t") == ("http://127.0.0.1:9000", "t")
+
+
+async def test_admin_token_from_configured_auth_db(tmp_path: Path) -> None:
+    """The constructor and `resolve_endpoint` both honor `storage.auth_db`."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "woodglue.yaml").write_text("namespaces: {}\nstorage:\n  auth_db: keys/auth.db\n")
+    (data_dir / "keys").mkdir()
+    store = AuthStore(data_dir / "keys" / "auth.db", resolve_roles({}))
+    store.ensure_admin_token()
+    admin = store.admin_tokens()[0]
+
+    assert resolve_token("http://h:1", data_dir=data_dir) == admin
+    assert resolve_endpoint("http://h:1", data_dir=data_dir) == ("http://h:1", admin)
+    client = WoodglueClient("http://h:1", data_dir=data_dir)
+    assert client._token == admin  # pyright: ignore[reportPrivateUsage]

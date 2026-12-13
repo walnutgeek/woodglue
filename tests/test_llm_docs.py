@@ -1,9 +1,10 @@
 """Tests for woodglue.apps.llm_docs generation."""
 
+import json
 from typing import Any
 
 from lythonic.compose.namespace import Namespace
-from pydantic import BaseModel
+from pydantic import BaseModel, create_model
 
 from woodglue.apps.llm_docs import (
     build_method_index,
@@ -179,20 +180,22 @@ def _response_schema(spec: dict[str, Any], name: str) -> dict[str, Any]:
     return _op(spec, name)["responses"]["200"]["content"]["application/json"]["schema"]
 
 
-def _deref(fragment: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
-    """Follow a `#/$defs/...` reference within the self-contained `fragment`."""
+def _deref(spec: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    """Follow a `#/components/schemas/...` reference, unwrapping a single-`allOf` wrapper."""
+    if len(schema.get("allOf", [])) == 1:
+        schema = schema["allOf"][0]
     ref = schema.get("$ref")
     if ref is None:
         return schema
-    assert ref.startswith("#/$defs/")
-    return fragment["$defs"][ref.removeprefix("#/$defs/")]
+    assert ref.startswith("#/components/schemas/")
+    return spec["components"]["schemas"][ref.removeprefix("#/components/schemas/")]
 
 
 def test_openapi_list_of_models_return():
     spec = _composite_spec()
     schema = _response_schema(spec, "list_items")
     assert schema["type"] == "array"
-    item = _deref(schema, schema["items"])
+    item = _deref(spec, schema["items"])
     assert set(item["properties"]) == {"label", "total"}
     assert schema["x-global-ref"].startswith("list[")
     assert schema["x-global-ref"].endswith(":ItemOut]")
@@ -202,13 +205,13 @@ def test_openapi_optional_and_dict_of_models_return():
     spec = _composite_spec()
     maybe = _response_schema(spec, "maybe_item")
     assert maybe["x-global-ref"].endswith(":ItemOut | None")
-    variants = [_deref(maybe, s) for s in maybe["anyOf"]]
+    variants = [_deref(spec, s) for s in maybe["anyOf"]]
     assert {"type": "null"} in variants
     assert any(set(v.get("properties", {})) == {"label", "total"} for v in variants)
 
     by_key = _response_schema(spec, "items_by_key")
     assert by_key["type"] == "object"
-    assert set(_deref(by_key, by_key["additionalProperties"])["properties"]) == {"label", "total"}
+    assert set(_deref(spec, by_key["additionalProperties"])["properties"]) == {"label", "total"}
     assert by_key["x-global-ref"].startswith("dict[str, ")
 
 
@@ -219,7 +222,81 @@ def test_openapi_non_primitive_params():
     ]
     inputs = props["inputs"]
     assert inputs["type"] == "array"
-    assert set(_deref(inputs, inputs["items"])["properties"]) == {"name", "count"}
+    assert set(_deref(spec, inputs["items"])["properties"]) == {"name", "count"}
     assert inputs["x-global-ref"].endswith(":ItemIn]")
     # Builtin-only composites get a real schema but need no reference.
     assert props["tags"] == {"type": "object", "additionalProperties": {"type": "integer"}}
+
+
+class Shelf(BaseModel):
+    items: list[ItemOut]
+
+
+# Same class name as `ItemOut` above, from another module.
+OtherItemOut = create_model("ItemOut", __module__="tests.other_models", code=(str, ...))
+
+
+def get_shelf(single: ItemIn) -> Shelf:
+    return Shelf(items=[ItemOut(label=single.name, total=single.count)])
+
+
+def other_item(code: str) -> OtherItemOut:  # pyright: ignore[reportInvalidTypeForm, reportUnknownParameterType]
+    return OtherItemOut(code=code)
+
+
+def _rich_spec() -> dict[str, Any]:
+    ns = Namespace()
+    for fn in (create_item, list_items, maybe_item, items_by_key, get_shelf, other_item):
+        ns.register(fn, nsref=fn.__name__, tags=["api"])
+    index = build_method_index({"c": (ns, NamespaceEntry(gref="dummy"))})
+    return generate_openapi_spec(index)
+
+
+def _all_refs(node: Any) -> list[str]:
+    if isinstance(node, dict):
+        own = [node["$ref"]] if isinstance(node.get("$ref"), str) else []
+        return own + [r for v in node.values() for r in _all_refs(v)]
+    if isinstance(node, list):
+        return [r for v in node for r in _all_refs(v)]
+    return []
+
+
+def _resolve_pointer(doc: dict[str, Any], ref: str) -> Any:
+    assert ref.startswith("#/"), ref
+    target: Any = doc
+    for part in ref.removeprefix("#/").split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(target, dict) or part not in target:
+            raise AssertionError(f"Dangling $ref {ref!r}")
+        target = target[part]
+    return target
+
+
+def test_openapi_every_ref_resolves():
+    spec = _rich_spec()
+    refs = _all_refs(spec)
+    assert refs, "expected the spec to use shared component schemas"
+    for ref in refs:
+        _resolve_pointer(spec, ref)
+    assert "$defs" not in json.dumps(spec)
+
+
+def test_openapi_single_model_uses_components():
+    spec = _rich_spec()
+    resp = _response_schema(spec, "create_item")
+    assert resp["x-global-ref"].endswith(":ItemOut")
+    assert set(_deref(spec, resp)["properties"]) == {"label", "total"}
+    shelf = _deref(spec, _response_schema(spec, "get_shelf"))
+    assert set(_deref(spec, shelf["properties"]["items"]["items"])["properties"]) == {
+        "label",
+        "total",
+    }
+
+
+def test_openapi_same_named_models_do_not_collide():
+    spec = _rich_spec()
+    mine = _deref(spec, _response_schema(spec, "create_item"))
+    other = _deref(spec, _response_schema(spec, "other_item"))
+    assert set(mine["properties"]) == {"label", "total"}
+    assert set(other["properties"]) == {"code"}
+    assert spec == _rich_spec()

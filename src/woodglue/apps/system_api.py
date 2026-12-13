@@ -56,7 +56,7 @@ from woodglue.access import (
     required_action,
 )
 from woodglue.apps.llm_docs import API_TAG, walk_namespace
-from woodglue.apps.rpc import INVALID_PARAMS, SYSTEM_PREFIX, RpcError
+from woodglue.apps.rpc import SYSTEM_PREFIX
 from woodglue.apps.ui_process import UiProcesses, UiState
 from woodglue.apps.uis import CONSOLE, ui_path
 from woodglue.auth_store import (
@@ -70,6 +70,7 @@ from woodglue.auth_store import (
 )
 from woodglue.config import NamespaceEntry, UiEntry
 from woodglue.engine import EngineRegistry, NamespaceEngine
+from woodglue.rpc_errors import InvalidParams
 
 
 class ArgInfo(BaseModel):
@@ -165,15 +166,13 @@ def _node_has_triggers(node: NamespaceNode) -> bool:
 
 def _get_engine(registry: EngineRegistry | None, namespace: str) -> NamespaceEngine:
     if registry is None:
-        raise RpcError(
-            INVALID_PARAMS, f"No engine for namespace '{namespace}': no engines configured"
-        )
+        raise InvalidParams(f"No engine for namespace '{namespace}': no engines configured")
     try:
         return registry.get(namespace)
     except KeyError:
         available = ", ".join(registry.list_prefixes()) or "(none)"
-        raise RpcError(
-            INVALID_PARAMS, f"No engine for namespace '{namespace}'. Available: {available}"
+        raise InvalidParams(
+            f"No engine for namespace '{namespace}'. Available: {available}"
         ) from None
 
 
@@ -193,7 +192,7 @@ def _check_trigger_node(engine: NamespaceEngine, namespace: str, name: str) -> N
 def _require_user_caller() -> Caller:
     caller = current_caller.get()
     if caller is None or caller.user_id is None:
-        raise RpcError(INVALID_PARAMS, "Tokens belong to a User; this request has none")
+        raise InvalidParams("Tokens belong to a User; this request has none")
     return caller
 
 
@@ -215,14 +214,14 @@ def build_system_namespace(
 
     def _store() -> AuthStore:
         if auth_store is None:
-            raise RpcError(INVALID_PARAMS, "Auth is disabled on this server")
+            raise InvalidParams("Auth is disabled on this server")
         return auth_store
 
     def _find_user(ref: str) -> User:
         try:
             return _store().find_user(ref)
         except UnknownUser as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     # -- Introspection methods --
 
@@ -248,7 +247,7 @@ def build_system_namespace(
     def list_methods(namespace: str) -> list[MethodInfo]:
         """List methods in a namespace with summary metadata."""
         if namespace not in namespaces or not _can_see(namespace):
-            raise RpcError(INVALID_PARAMS, f"Namespace '{namespace}' not found")
+            raise InvalidParams(f"Namespace '{namespace}' not found")
         ns_obj, _entry = namespaces[namespace]
         caller = current_caller.get()
         result: list[MethodInfo] = []
@@ -272,14 +271,12 @@ def build_system_namespace(
     def describe_method(namespace: str, nsref: str) -> MethodInfo:
         """Full method detail including args, return type, and config."""
         if namespace not in namespaces or not _can_see(namespace):
-            raise RpcError(INVALID_PARAMS, f"Namespace '{namespace}' not found")
+            raise InvalidParams(f"Namespace '{namespace}' not found")
         ns_obj, _entry = namespaces[namespace]
         try:
             node = ns_obj.get(nsref)
         except KeyError:
-            raise RpcError(
-                INVALID_PARAMS, f"Method '{nsref}' not found in namespace '{namespace}'"
-            ) from None
+            raise InvalidParams(f"Method '{nsref}' not found in namespace '{namespace}'") from None
 
         method = node.method
         iface = method.interface
@@ -447,16 +444,16 @@ def build_system_namespace(
         caller = _require_user_caller()
         assert caller.user_id is not None
         if caller.pending:
-            raise RpcError(INVALID_PARAMS, "Users pending approval cannot create tokens")
+            raise InvalidParams("Users pending approval cannot create tokens")
         if not caller.may_issue_credentials:
-            raise RpcError(INVALID_PARAMS, "Narrowed and Delegated Tokens cannot create tokens")
+            raise InvalidParams("Narrowed and Delegated Tokens cannot create tokens")
         expires_at = (
             datetime.now(UTC) + timedelta(days=expires_in_days) if expires_in_days else None
         )
         try:
             return _store().create_token(caller.user_id, name, expires_at=expires_at, grants=grants)
         except (ValueError, UserPending, UserDisabled) as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     def list_tokens(user: str | None = None) -> list[TokenInfo]:
         """Your Personal Access Tokens, or another User's (needs `admin`). Secrets are never shown."""
@@ -474,7 +471,7 @@ def build_system_namespace(
         caller = _require_user_caller()
         owner = _store().token_owner(token_id)
         if owner is None or (owner != caller.user_id and not caller.can(Action.admin)):
-            raise RpcError(INVALID_PARAMS, f"No token {token_id!r}")
+            raise InvalidParams(f"No token {token_id!r}")
         return _store().revoke_token(token_id)
 
     def describe_initiators(initiators: list[str]) -> dict[str, str]:
@@ -531,7 +528,7 @@ def build_system_namespace(
         try:
             return _store().create_service_user(name)
         except ValueError as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     def approve_user(user: str, roles: list[str] | None = None) -> None:
         """
@@ -542,7 +539,7 @@ def build_system_namespace(
         try:
             _store().approve_user(_find_user(user).id, roles or ())
         except ValueError as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     def disable_user(user: str) -> None:
         """Disable a User and revoke all of its credentials. This also denies a `pending` User."""
@@ -550,7 +547,7 @@ def build_system_namespace(
         try:
             _store().set_disabled(_find_user(user).id, True)
         except ValueError as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     def enable_user(user: str) -> None:
         """
@@ -561,7 +558,7 @@ def build_system_namespace(
         try:
             _store().set_disabled(_find_user(user).id, False)
         except ValueError as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     def delete_user(user: str) -> None:
         """
@@ -572,7 +569,7 @@ def build_system_namespace(
         try:
             _store().delete_user(_find_user(user).id)
         except ValueError as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     def assign_role(user: str, role: str) -> None:
         """Give a User a Role."""
@@ -580,7 +577,7 @@ def build_system_namespace(
         try:
             _store().assign_role(_find_user(user).id, role)
         except ValueError as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     def unassign_role(user: str, role: str) -> None:
         """Take a Role away from a User. The built-in `admin` always keeps `admin`."""
@@ -588,7 +585,7 @@ def build_system_namespace(
         try:
             _store().unassign_role(_find_user(user).id, role)
         except ValueError as exc:
-            raise RpcError(INVALID_PARAMS, str(exc)) from None
+            raise InvalidParams(str(exc)) from None
 
     for fn, fn_nsref in [
         (list_uis, "list_uis"),

@@ -14,7 +14,6 @@ from lythonic.compose import Method
 from lythonic.compose.namespace import Namespace, NamespaceNode
 from typing_extensions import override
 
-from woodglue.apps.rpc import INVALID_PARAMS, RpcError
 from woodglue.apps.server import create_app
 from woodglue.apps.system_api import (
     ArgInfo,
@@ -26,6 +25,7 @@ from woodglue.apps.system_api import (
 from woodglue.config import NamespaceEntry
 from woodglue.engine import EngineRegistry, create_engine
 from woodglue.mount import MountContext
+from woodglue.rpc_errors import INVALID_PARAMS, RpcError
 
 
 def _make_registry_with_ns(tmp_path: Path) -> EngineRegistry:

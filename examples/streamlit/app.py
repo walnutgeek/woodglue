@@ -11,7 +11,7 @@ import asyncio
 
 import streamlit as st
 
-from woodglue.client import WoodglueRpcError
+from woodglue.rpc_errors import WoodglueRpcError
 from woodglue.ui_support import current_client, current_user
 
 st.title("Hello from woodglue")

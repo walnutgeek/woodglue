@@ -21,9 +21,9 @@ Every request runs as a `woodglue.access.Caller` (see `woodglue.apps.authn`):
 
 Errors raised by a node:
 
-- `RpcError` (or a subclass, such as the standard ones in
-  `woodglue.rpc_errors`, which also lists every code) reports an
-  application error to the client:
+- `woodglue.rpc_errors.RpcError` (or a subclass, such as the standard ones
+  in that module, which also lists every code) reports an application error
+  to the client:
   the response error object is `{"code": exc.code, "message": exc.message}`,
   plus `"data"` when `exc.data` is not `None` (serialized like results).
   It is logged at WARNING with the method name, code and message, without a
@@ -50,15 +50,17 @@ from typing_extensions import override
 
 from woodglue.access import AccessDenied, Caller, current_caller, required_action
 from woodglue.apps.authn import AuthVia, authenticate, is_same_origin
-from woodglue.rpc_errors import FORBIDDEN as FORBIDDEN
-from woodglue.rpc_errors import INTERNAL_ERROR as INTERNAL_ERROR
-from woodglue.rpc_errors import INVALID_PARAMS as INVALID_PARAMS
-from woodglue.rpc_errors import INVALID_REQUEST as INVALID_REQUEST
-from woodglue.rpc_errors import METHOD_NOT_FOUND as METHOD_NOT_FOUND
-from woodglue.rpc_errors import PARSE_ERROR as PARSE_ERROR
-from woodglue.rpc_errors import UNAUTHORIZED as UNAUTHORIZED
-from woodglue.rpc_errors import RpcError as RpcError
-from woodglue.rpc_errors import WoodglueRpcError
+from woodglue.rpc_errors import (
+    FORBIDDEN,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    PARSE_ERROR,
+    UNAUTHORIZED,
+    RpcError,
+    WoodglueRpcError,
+)
 
 logger = logging.getLogger(__name__)
 

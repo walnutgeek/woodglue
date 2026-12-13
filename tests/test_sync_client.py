@@ -72,8 +72,8 @@ async def test_call_from_running_loop(server_url: str) -> None:
 
 
 def test_server_error_raised_as_async_client_does(server_url: str) -> None:
-    from woodglue.client import SyncWoodglueClient, WoodglueClient, WoodglueRpcError
-    from woodglue.rpc_errors import NotFound
+    from woodglue.client import SyncWoodglueClient, WoodglueClient
+    from woodglue.rpc_errors import NotFound, WoodglueRpcError
 
     async def async_error() -> BaseException:
         try:

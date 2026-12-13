@@ -247,36 +247,69 @@ def generate_method_markdown(prefix: str, method_name: str, node: NamespaceNode)
 # ---- OpenAPI generation ----
 
 
-def _python_type_to_schema(annotation: Any) -> dict[str, Any]:
-    """Map a Python type annotation to a JSON Schema fragment.
+_COMPONENTS_REF_TEMPLATE = "#/components/schemas/{model}"
+
+_PRIMITIVE_SCHEMAS: dict[Any, dict[str, Any]] = {
+    None: {"type": "string"},
+    inspect.Parameter.empty: {"type": "string"},
+    int: {"type": "integer"},
+    float: {"type": "number"},
+    str: {"type": "string"},
+    bool: {"type": "boolean"},
+}
+
+
+def _annotation_schemas(
+    annotations: list[Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    JSON Schemas for `annotations`, in order, and the `components/schemas` they
+    reference.
+
+    Every model is emitted once into the shared components and referenced by
+    `$ref`, so the document has no per-fragment `$defs`. Pydantic names a
+    component after its class, qualifying it with the module only when two
+    classes share a name, so names are stable for a given set of methods.
 
     Annotations that involve importable classes (a `BaseModel`, `list[Model]`,
     `Model | None`, ...) get an `x-global-ref` vendor extension holding their
     `woodglue.type_ref` reference for smart client deserialization; for a single
-    class that is its `module:QualName`.
-
-    Each fragment is self-contained: nested models live in its own `$defs`,
-    as pydantic emits them, rather than in shared `components`. An annotation
+    class that is its `module:QualName`. A bare `$ref` is wrapped in `allOf`,
+    since OpenAPI 3.0 ignores the siblings of a `$ref`. An annotation
     pydantic cannot describe gets the unconstrained schema `{}`.
     """
-    if annotation is None or annotation is inspect.Parameter.empty:
-        return {"type": "string"}
-    if annotation is int:
-        return {"type": "integer"}
-    if annotation is float:
-        return {"type": "number"}
-    if annotation is str:
-        return {"type": "string"}
-    if annotation is bool:
-        return {"type": "boolean"}
-    try:
-        schema = TypeAdapter(annotation).json_schema()
-    except Exception:
-        return {}
-    gref = format_type_ref(annotation)
-    if gref is not None:
-        schema["x-global-ref"] = gref
-    return schema
+    schemas: list[dict[str, Any]] = []
+    adapters: dict[int, TypeAdapter[Any]] = {}
+    for i, annotation in enumerate(annotations):
+        try:
+            primitive = _PRIMITIVE_SCHEMAS.get(annotation)
+        except TypeError:  # unhashable annotation
+            primitive = None
+        if primitive is not None:
+            schemas.append(dict(primitive))
+            continue
+        schemas.append({})
+        try:
+            adapter: TypeAdapter[Any] = TypeAdapter(annotation)
+            # Checked one by one so a single bad annotation cannot fail the batch.
+            adapter.json_schema()
+        except Exception:
+            continue
+        adapters[i] = adapter
+
+    if not adapters:
+        return schemas, {}
+    by_key, defs = TypeAdapter.json_schemas(
+        [(i, "validation", adapter) for i, adapter in adapters.items()],
+        ref_template=_COMPONENTS_REF_TEMPLATE,
+    )
+    for (i, _mode), generated in by_key.items():
+        schema: dict[str, Any] = {"allOf": [generated]} if set(generated) == {"$ref"} else generated
+        gref = format_type_ref(annotations[i])
+        if gref is not None:
+            schema["x-global-ref"] = gref
+        schemas[i] = schema
+    return schemas, defs.get("$defs", {})
 
 
 def _json_safe_default(value: Any) -> Any:
@@ -290,69 +323,78 @@ def generate_openapi_spec(
     method_index: dict[str, dict[str, NamespaceNode]],
 ) -> dict[str, Any]:
     """Build an OpenAPI 3.0.3 spec dict from the method index."""
+    entries = [
+        (f"{prefix}.{leaf_name}", node)
+        for prefix in sorted(method_index)
+        for leaf_name, node in sorted(method_index[prefix].items())
+    ]
+    # Every annotation is described in one pass so models share component schemas.
+    annotations: list[Any] = []
+    for _qualified, node in entries:
+        annotations.extend(arg.annotation for arg in node.method.args)
+        annotations.append(node.method.return_annotation)
+    schemas, components = _annotation_schemas(annotations)
+    next_schema = iter(schemas)
+
     paths: dict[str, Any] = {}
+    for qualified, node in entries:
+        method = node.method
+        path = f"/rpc/{qualified}"
 
-    for prefix in sorted(method_index):
-        for leaf_name, node in sorted(method_index[prefix].items()):
-            method = node.method
-            qualified = f"{prefix}.{leaf_name}"
-            path = f"/rpc/{qualified}"
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for arg in method.args:
+            prop = next(next_schema)
+            if arg.description:
+                prop["description"] = arg.description
+            if arg.default is not None and arg.default is not inspect.Parameter.empty:
+                prop["default"] = _json_safe_default(arg.default)
+            properties[arg.name] = prop
+            if not arg.is_optional:
+                required.append(arg.name)
 
-            properties: dict[str, Any] = {}
-            required: list[str] = []
-            for arg in method.args:
-                prop = _python_type_to_schema(arg.annotation)
-                if arg.description:
-                    prop["description"] = arg.description
-                if arg.default is not None and arg.default is not inspect.Parameter.empty:
-                    prop["default"] = _json_safe_default(arg.default)
-                properties[arg.name] = prop
-                if not arg.is_optional:
-                    required.append(arg.name)
+        request_body_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+        }
+        if required:
+            request_body_schema["required"] = required
 
-            request_body_schema: dict[str, Any] = {
-                "type": "object",
-                "properties": properties,
-            }
-            if required:
-                request_body_schema["required"] = required
+        response_schema = next(next_schema)
+        ret = method.return_annotation
+        if ret is None or ret is inspect.Parameter.empty:
+            response_schema = {"type": "object"}
 
-            ret = method.return_annotation
-            if ret is None or ret is inspect.Parameter.empty:
-                response_schema: dict[str, Any] = {"type": "object"}
-            else:
-                response_schema = _python_type_to_schema(ret)
-
-            summary = _docstring_teaser(method.doc)
-            operation: dict[str, Any] = {
-                "summary": summary or qualified,
-                "operationId": qualified,
-                "requestBody": {
-                    "required": bool(required),
-                    "content": {
-                        "application/json": {
-                            "schema": request_body_schema,
-                        }
-                    },
-                },
-                "responses": {
-                    "200": {
-                        "description": "Successful response",
-                        "content": {
-                            "application/json": {
-                                "schema": response_schema,
-                            }
-                        },
+        summary = _docstring_teaser(method.doc)
+        operation: dict[str, Any] = {
+            "summary": summary or qualified,
+            "operationId": qualified,
+            "requestBody": {
+                "required": bool(required),
+                "content": {
+                    "application/json": {
+                        "schema": request_body_schema,
                     }
                 },
-            }
-            if method.doc:
-                operation["description"] = method.doc.strip()
-            operation["x-required-action"] = str(required_action(node.requires))
+            },
+            "responses": {
+                "200": {
+                    "description": "Successful response",
+                    "content": {
+                        "application/json": {
+                            "schema": response_schema,
+                        }
+                    },
+                }
+            },
+        }
+        if method.doc:
+            operation["description"] = method.doc.strip()
+        operation["x-required-action"] = str(required_action(node.requires))
 
-            paths[path] = {"post": operation}
+        paths[path] = {"post": operation}
 
-    return {
+    spec: dict[str, Any] = {
         "openapi": "3.0.3",
         "info": {
             "title": "Woodglue JSON-RPC API",
@@ -360,6 +402,9 @@ def generate_openapi_spec(
         },
         "paths": paths,
     }
+    if components:
+        spec["components"] = {"schemas": components}
+    return spec
 
 
 # ---- Tornado handlers ----
