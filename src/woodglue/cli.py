@@ -240,7 +240,7 @@ def start(ctx: RunContext) -> None:  # pyright: ignore[reportUnusedParameter]
     from woodglue.apps.ui_process import UiProcesses
 
     api_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    ui_processes = UiProcesses(config.uis, f"http://{api_host}:{port}")
+    ui_processes = UiProcesses(config.uis, f"http://{api_host}:{port}", data_dir)
 
     # Always mount the system namespace (introspection + engine facade)
     from woodglue.apps.system_api import build_system_namespace

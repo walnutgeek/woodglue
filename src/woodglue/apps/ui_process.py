@@ -13,8 +13,10 @@ For each UI with `kind` or `command` (see `woodglue.config.UiEntry`),
   down its state is `failed`, which `system.list_uis` reports.
 - Its stdout and stderr go to the log as `woodglue.ui.<name>`.
 
-The process environment adds the UI's `env` and `WOODGLUE_URL`, the loopback
-address of the woodglue API.
+The process environment adds the UI's `env`, `WOODGLUE_URL`, the loopback
+address of the woodglue API, and `WOODGLUE_DATA_DIR`, the woodglue data
+directory. With these, `woodglue.client.WoodglueClient.from_env()` in the
+process calls the API with the local admin token.
 
 An `upstream` UI has no process; `UiProcesses.upstream` returns its URL as is.
 """
@@ -30,6 +32,7 @@ import sys
 import time
 from collections.abc import Mapping
 from enum import StrEnum
+from pathlib import Path
 
 import tornado.httpclient
 
@@ -109,6 +112,7 @@ class UiProcess:
     name: str
     entry: UiEntry
     woodglue_url: str
+    data_dir: Path | None
     state: UiState
     port: int | None
     pid: int | None
@@ -120,10 +124,13 @@ class UiProcess:
     _stopping: bool
     _changed: asyncio.Condition
 
-    def __init__(self, name: str, entry: UiEntry, woodglue_url: str) -> None:
+    def __init__(
+        self, name: str, entry: UiEntry, woodglue_url: str, data_dir: Path | None = None
+    ) -> None:
         self.name = name
         self.entry = entry
         self.woodglue_url = woodglue_url
+        self.data_dir = data_dir
         self.state = UiState.stopped
         self.port = None
         self.pid = None
@@ -197,6 +204,8 @@ class UiProcess:
         self.port = _free_port()
         command = ui_command(self.name, self.entry, self.port)
         env = {**os.environ, **self.entry.env, "WOODGLUE_URL": self.woodglue_url}
+        if self.data_dir is not None:
+            env["WOODGLUE_DATA_DIR"] = str(self.data_dir)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command,
@@ -252,9 +261,11 @@ class UiProcesses:
     _processes: dict[str, UiProcess]
     _upstreams: dict[str, str]
 
-    def __init__(self, uis: Mapping[str, UiEntry], woodglue_url: str) -> None:
+    def __init__(
+        self, uis: Mapping[str, UiEntry], woodglue_url: str, data_dir: Path | None = None
+    ) -> None:
         self._processes = {
-            name: UiProcess(name, entry, woodglue_url)
+            name: UiProcess(name, entry, woodglue_url, data_dir)
             for name, entry in uis.items()
             if entry.is_supervised
         }
