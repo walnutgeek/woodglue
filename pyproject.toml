@@ -40,7 +40,7 @@ classifiers = [
 dependencies = [
     "lythonic>=0.0.29",
     "polars",
-    "tornado",
+    "tornado>=6.6",
     "cryptography",
     "pyjwt[crypto]>=2.15.1",
     "strif>=3.1.0",

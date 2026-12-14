@@ -3023,7 +3023,7 @@ requires-dist = [
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
     { name = "ruamel-yaml", specifier = ">=0.18" },
     { name = "strif", specifier = ">=3.1.0" },
-    { name = "tornado" },
+    { name = "tornado", specifier = ">=6.6" },
 ]
 
 [package.metadata.requires-dev]
