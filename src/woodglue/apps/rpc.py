@@ -119,7 +119,7 @@ def error_object(exc: BaseException, method: str) -> dict[str, Any]:
         if exc.data is not None:
             error["data"] = serialize_result(exc.data)
         return error
-    logger.error("Internal error calling %s", method, exc_info=exc)
+    logger.exception("Internal error calling %s", method, exc_info=exc)
     return {"code": INTERNAL_ERROR, "message": "Internal error"}
 
 
@@ -149,6 +149,7 @@ class PreparedCall:
         any runs it starts to the Caller. With `sync_in_thread`, a sync method
         runs in a worker thread, which gets a copy of that context.
         """
+        # Set current_mount context var for this namespace
         mount_token = current_mount.set(self.mount) if self.mount else None
         caller_token = current_caller.set(self.caller)
         try:
@@ -186,6 +187,7 @@ class Dispatcher:
         object, or `None`). Raises `RpcError` for an unknown or hidden method,
         a missing Grant, or invalid parameters.
         """
+        # Resolve namespace and method via dot prefix
         dot_pos = method.find(".")
         prefix = method[:dot_pos] if dot_pos >= 0 else ""
         node = self.method_index.get(prefix, {}).get(method[dot_pos + 1 :])
@@ -201,6 +203,7 @@ class Dispatcher:
             if not caller.can(action, prefix):
                 raise Forbidden(str(AccessDenied(action, prefix)))
 
+        # Build kwargs from params
         method_args = node.method.args
         if params is None:
             named: dict[str, Any] = {}
@@ -215,6 +218,7 @@ class Dispatcher:
         else:
             raise InvalidParams("params must be an array or object")
 
+        # Validate required params
         for arg_info in method_args:
             if not arg_info.is_optional and arg_info.name not in named:
                 raise InvalidParams(f"Missing required parameter: {arg_info.name}")
@@ -323,6 +327,7 @@ class JsonRpcHandler(tornado.web.RequestHandler):
             self.write({"jsonrpc": "2.0", "error": error_object(exc, method), "id": request_id})
             return
 
+        # Return result
         self.write(
             {
                 "jsonrpc": "2.0",

@@ -77,7 +77,7 @@ from pydantic_core import to_jsonable_python
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.ioloop import IOLoop
 
-from woodglue.operations import Operation, OperationState
+from woodglue.operations import MAX_WAIT_SECONDS, Operation, OperationState
 from woodglue.rpc_errors import INTERNAL_ERROR, client_error
 from woodglue.type_ref import parse_type_ref, type_adapter
 
@@ -92,8 +92,8 @@ R_co = TypeVar("R_co", covariant=True)
 _SPEC_RETRY_SECONDS = 30.0
 """How long after a failed lazy spec fetch before a call tries again."""
 
-_POLL_SECONDS = 15.0
-"""Long-poll length of `wait`, the server's cap, under the 20 s request timeout."""
+_POLL_SECONDS = MAX_WAIT_SECONDS
+"""Long-poll length of `wait`: the server's cap."""
 
 
 class OperationPending(Exception):

@@ -242,6 +242,14 @@ class OperationsTestCase(tornado.testing.AsyncHTTPTestCase):
         got = self.ok("operator", "system.get_operation", id=op["id"])
         assert got["state"] == "cancelled" and got["result"] is None
 
+    def test_disabled_owner_does_not_stop_run(self) -> None:
+        op = self.submit("operator", "reports.blocked")
+        self.store.set_disabled(op["owner"], True)
+        release_sync.set()
+        assert self.finished("admin", op["id"])["result"] == "done"
+        err = self.rpc("operator", "system.get_operation", id=op["id"])["error"]
+        assert err["code"] == -32000
+
     def test_purge_needs_admin(self) -> None:
         op = self.submit("operator", "reports.add", params={"a": 1, "b": 1})
         _ = self.finished("operator", op["id"])

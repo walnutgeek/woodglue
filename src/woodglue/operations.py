@@ -33,6 +33,9 @@ from pydantic import BaseModel
 
 DEFAULT_TTL = timedelta(hours=24)
 
+MAX_WAIT_SECONDS = 15.0
+"""Longest long-poll of `system.get_operation`, under the client's 20 s request timeout."""
+
 
 class OperationState(StrEnum):
     running = "running"
@@ -71,6 +74,7 @@ class OperationConflict(Exception):
 
 
 def new_operation_id() -> str:
+    """A random id for an Operation submitted without one."""
     return f"op_{secrets.token_hex(8)}"
 
 
@@ -209,7 +213,7 @@ class OperationStore:
         row = self._live_row(operation_id)
         return self._row_to_operation(row) if row else None
 
-    def list(
+    def list_operations(
         self, owner: str | None = None, state: OperationState | None = None
     ) -> list[Operation]:
         """Unexpired Operations, newest first, without results. `owner=None` lists all."""
@@ -273,10 +277,12 @@ class OperationStore:
         return cursor.rowcount
 
     def delete(self, operation_id: str) -> bool:
+        """Delete an Operation whatever its state. Returns whether it existed."""
         cursor = self._conn.execute("DELETE FROM operations WHERE id = ?", (operation_id,))
         return cursor.rowcount > 0
 
     def delete_expired(self) -> int:
+        """Delete Operations past `expires_at`. Returns how many."""
         cursor = self._conn.execute(
             "DELETE FROM operations WHERE expires_at <= ?", (_iso(self.clock()),)
         )

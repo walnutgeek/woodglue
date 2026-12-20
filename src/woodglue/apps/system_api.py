@@ -65,7 +65,7 @@ from woodglue.access import (
     required_action,
 )
 from woodglue.apps.llm_docs import API_TAG, walk_namespace
-from woodglue.apps.operation_runner import MAX_WAIT_SECONDS, OperationRunner
+from woodglue.apps.operation_runner import OperationRunner
 from woodglue.apps.rpc import SYSTEM_PREFIX
 from woodglue.apps.ui_process import UiProcesses, UiState
 from woodglue.apps.uis import CONSOLE, ui_path
@@ -81,6 +81,7 @@ from woodglue.auth_store import (
 from woodglue.config import NamespaceEntry, UiEntry
 from woodglue.engine import EngineRegistry, NamespaceEngine
 from woodglue.operations import (
+    MAX_WAIT_SECONDS,
     Operation,
     OperationConflict,
     OperationState,
@@ -588,7 +589,7 @@ def build_system_namespace(
             except ValueError:
                 raise InvalidParams(f"Unknown state {state!r}") from None
         owner = None if _is_admin() else _operation_owner()
-        return _runner().store.list(owner=owner, state=state)
+        return _runner().store.list_operations(owner=owner, state=state)
 
     def cancel_operation(id: str) -> Operation:
         """

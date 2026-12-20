@@ -31,9 +31,6 @@ from woodglue.rpc_errors import INTERNAL_ERROR
 
 logger = logging.getLogger(__name__)
 
-MAX_WAIT_SECONDS = 15.0
-"""Longest long-poll in `get_operation`, under the client's 20 s request timeout."""
-
 SWEEP_INTERVAL_SECONDS = 600.0
 
 INTERRUPTED_ERROR: dict[str, Any] = {"code": INTERNAL_ERROR, "message": "Interrupted by restart"}
@@ -47,14 +44,10 @@ class OperationRunner:
 
     store: OperationStore
     dispatcher: Dispatcher | None
-    sweep_interval: float
 
-    def __init__(
-        self, store: OperationStore, *, sweep_interval: float = SWEEP_INTERVAL_SECONDS
-    ) -> None:
+    def __init__(self, store: OperationStore) -> None:
         self.store = store
         self.dispatcher = None
-        self.sweep_interval = sweep_interval
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._finished: dict[str, asyncio.Event] = {}
         self._sweeper: asyncio.Task[None] | None = None
@@ -80,15 +73,11 @@ class OperationRunner:
             _ = self.store.finish(
                 operation_id, OperationState.succeeded, result=serialize_result(result)
             )
-        except asyncio.CancelledError as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             task = asyncio.current_task()
-            if task is not None and task.cancelling():
+            if isinstance(exc, asyncio.CancelledError) and task and task.cancelling():
                 raise
-            # Raised by the method itself, not a cancel of this task.
-            _ = self.store.finish(
-                operation_id, OperationState.failed, error=error_object(exc, call.method)
-            )
-        except Exception as exc:
+            # Any other `CancelledError` was raised by the method itself.
             _ = self.store.finish(
                 operation_id, OperationState.failed, error=error_object(exc, call.method)
             )
@@ -136,4 +125,4 @@ class OperationRunner:
                     logger.info("Deleted %d expired Operations", deleted)
             except Exception:
                 logger.exception("Operation sweep failed")
-            await asyncio.sleep(self.sweep_interval)
+            await asyncio.sleep(SWEEP_INTERVAL_SECONDS)

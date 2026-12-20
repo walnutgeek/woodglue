@@ -75,7 +75,7 @@ def test_expiry_and_id_reuse(store: OperationStore, clock: Clock) -> None:
     _ = store.finish("op1", OperationState.succeeded, result=1)
     clock.now += timedelta(hours=1)
     assert store.get("op1") is None
-    assert store.list() == []
+    assert store.list_operations() == []
     op, created = store.create("op1", "ns.other", {}, "u2")
     assert created and op.owner == "u2"
 
@@ -87,7 +87,7 @@ def test_delete_expired(store: OperationStore, clock: Clock) -> None:
     _ = store.finish("op1", OperationState.failed, error={"code": -32603, "message": "x"})
     clock.now += timedelta(hours=2)
     assert store.delete_expired() == 2
-    assert [o.id for o in store.list()] == ["op2"]
+    assert [o.id for o in store.list_operations()] == ["op2"]
 
 
 def test_list_filters_and_omits_results(store: OperationStore, clock: Clock) -> None:
@@ -97,9 +97,9 @@ def test_list_filters_and_omits_results(store: OperationStore, clock: Clock) -> 
     clock.now += timedelta(seconds=1)
     _ = store.create("c", "ns.m", {}, "u1")
     _ = store.finish("a", OperationState.succeeded, result="big")
-    assert [o.id for o in store.list()] == ["c", "b", "a"]
-    assert [o.id for o in store.list(owner="u1")] == ["c", "a"]
-    listed = store.list(state=OperationState.succeeded)
+    assert [o.id for o in store.list_operations()] == ["c", "b", "a"]
+    assert [o.id for o in store.list_operations(owner="u1")] == ["c", "a"]
+    listed = store.list_operations(state=OperationState.succeeded)
     assert [o.id for o in listed] == ["a"]
     assert listed[0].result is None and listed[0].result_bytes == 5
 
@@ -116,7 +116,7 @@ def test_fail_running_and_purge(store: OperationStore, clock: Clock) -> None:
     clock.now += timedelta(minutes=10)
     assert store.purge(timedelta(minutes=20)) == 0
     assert store.purge(timedelta(minutes=5)) == 2
-    assert [o.id for o in store.list()] == ["c"]
+    assert [o.id for o in store.list_operations()] == ["c"]
 
 
 def test_delete(store: OperationStore) -> None:
