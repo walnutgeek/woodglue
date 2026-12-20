@@ -94,3 +94,11 @@ _Avoid_: dynamic UI, app server, Streamlit UI (as the general term)
 A secret that woodglue hands to a process-backed UI so the UI can call the API as the
 viewing User, limited to the UI's own Grants. It ends when that User's Session ends.
 _Avoid_: forwarded token, impersonation token
+
+### Calls and results
+
+**Operation**:
+One method call submitted to run in the background, held by the server with its
+state and, once finished, its result or error. It belongs to the User who submitted
+it and is removed after a retention period.
+_Avoid_: job, task, run, future, long-running method
