@@ -32,7 +32,8 @@ from woodglue.apps.identity_providers import (
     make_trusted_proxies,
 )
 from woodglue.apps.llm_docs import build_method_index, walk_namespace
-from woodglue.apps.rpc import JsonRpcHandler
+from woodglue.apps.operation_runner import OperationRunner
+from woodglue.apps.rpc import Dispatcher, JsonRpcHandler
 from woodglue.apps.ui_process import UiProcesses
 from woodglue.apps.ui_proxy import UiProxyHandler, UiSockets
 from woodglue.apps.uis import UiStaticHandler, VerifyHandler, ui_path
@@ -164,6 +165,7 @@ def create_app(
     mounts: dict[str, MountContext] | None = None,
     auth_store: AuthStore | None = None,
     ui_processes: UiProcesses | None = None,
+    operations: OperationRunner | None = None,
 ) -> tornado.web.Application:
     """
     Build a Tornado Application with JSON-RPC and optional docs/UI routes.
@@ -174,8 +176,10 @@ def create_app(
 
     With auth enabled, `auth_store` defaults to one opened on
     `config.storage.auth_db`, which must then be set; pass it to share the
-    instance the system namespace uses. Without `config`, auth is disabled. `ui_processes` supervises Process-backed UIs; the caller
-    starts and stops it (see `wgl start`).
+    instance the system namespace uses. Without `config`, auth is disabled.
+    `ui_processes` supervises Process-backed UIs; the caller starts and stops
+    it (see `wgl start`). `operations` is the runner the system namespace was
+    built with; it is given this app's dispatcher.
     """
     if config is None:
         config = WoodglueConfig(namespaces={}, auth=AuthConfig(enabled=False))
@@ -189,6 +193,9 @@ def create_app(
 
     method_index = build_method_index(namespaces)
     _check_required_actions(namespaces, config)
+    dispatcher = Dispatcher(method_index, mounts or {})
+    if operations is not None:
+        operations.dispatcher = dispatcher
 
     handlers: list[Any] = [
         (r"/rpc", JsonRpcHandler),
@@ -284,6 +291,7 @@ def create_app(
         log_function=log_request,
         namespaces=plain_namespaces,
         method_index=method_index,
+        dispatcher=dispatcher,
         config=config,
         auth_enabled=config.auth.enabled,
         auth_store=auth_store,

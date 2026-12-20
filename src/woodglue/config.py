@@ -97,6 +97,7 @@ class WoodglueStorageConfig(StorageConfig):
     """
 
     auth_db: Path | None = None
+    operations_db: Path | None = None
     log_level: str = "INFO"
     log_max_bytes: int = 10 * 1024 * 1024
     log_backup_count: int = 5
@@ -116,6 +117,15 @@ class WoodglueStorageConfig(StorageConfig):
         (which disables the file log).
         """
         return self._log_file_explicit
+
+
+class OperationsConfig(BaseModel):
+    """
+    Operations (see `woodglue.operations`). A finished Operation is kept for
+    `ttl_hours`; running ones never expire.
+    """
+
+    ttl_hours: float = Field(default=24.0, gt=0)
 
 
 class DocsConfig(BaseModel):
@@ -462,6 +472,9 @@ class WoodglueConfig(BaseModel):
 
     `logging`, when present, is a `logging.config.dictConfig` dict that replaces
     woodglue's default logging setup (see `woodglue.log_setup`).
+
+    `operations` sets how long finished Operations are kept; they are stored in
+    `storage.operations_db` (default `operations.db` in the data dir).
     """
 
     host: str = "127.0.0.1"
@@ -471,6 +484,7 @@ class WoodglueConfig(BaseModel):
     docs: DocsConfig = DocsConfig()
     ui: UiConfig = UiConfig()
     auth: AuthConfig = AuthConfig()
+    operations: OperationsConfig = OperationsConfig()
     uis: dict[str, UiEntry] = {}
     logging: dict[str, Any] | None = None
 

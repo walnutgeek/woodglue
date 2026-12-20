@@ -32,10 +32,19 @@ all tagged `["api"]`. Always mounted as the `system` prefix with
   `whoami().admin` tells a client such as the Console whether to offer them.
   `builtin` on a User or Role marks the built-in `admin`, which cannot be
   disabled, deleted, or lose the `admin` Role.
+- Operations (see `woodglue.operations`): `submit` runs any method in the
+  background and needs what a direct call of it needs. An Operation belongs to
+  the User who submitted it (`anonymous` with auth disabled): `get_operation`,
+  `cancel_operation` and `delete_operation` are allowed to it and to `admin`,
+  and report any other Operation as not found; `list_operations` shows one's
+  own, or all with `admin`. `purge_operations` needs `admin`. A User disabled,
+  or a token revoked, while its Operation runs does not stop it, but reading
+  the result needs a valid credential.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -56,6 +65,7 @@ from woodglue.access import (
     required_action,
 )
 from woodglue.apps.llm_docs import API_TAG, walk_namespace
+from woodglue.apps.operation_runner import MAX_WAIT_SECONDS, OperationRunner
 from woodglue.apps.rpc import SYSTEM_PREFIX
 from woodglue.apps.ui_process import UiProcesses, UiState
 from woodglue.apps.uis import CONSOLE, ui_path
@@ -70,7 +80,15 @@ from woodglue.auth_store import (
 )
 from woodglue.config import NamespaceEntry, UiEntry
 from woodglue.engine import EngineRegistry, NamespaceEngine
-from woodglue.rpc_errors import InvalidParams
+from woodglue.operations import (
+    Operation,
+    OperationConflict,
+    OperationState,
+    new_operation_id,
+)
+from woodglue.rpc_errors import Conflict, InternalError, InvalidParams, NotFound
+
+_OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
 class ArgInfo(BaseModel):
@@ -189,6 +207,16 @@ def _check_trigger_node(engine: NamespaceEngine, namespace: str, name: str) -> N
     check(required_action(node.requires), namespace)
 
 
+def _operation_owner() -> str:
+    caller = current_caller.get()
+    return caller.user_id if caller is not None and caller.user_id else "anonymous"
+
+
+def _is_admin() -> bool:
+    caller = current_caller.get()
+    return caller is None or caller.can(Action.admin)
+
+
 def _require_user_caller() -> Caller:
     caller = current_caller.get()
     if caller is None or caller.user_id is None:
@@ -203,11 +231,13 @@ def build_system_namespace(
     uis: Mapping[str, UiEntry] | None = None,
     console: bool = True,
     ui_processes: UiProcesses | None = None,
+    operations: OperationRunner | None = None,
 ) -> Namespace:
     """
     Build the system Namespace. `auth_store` is `None` when auth is disabled;
     the token and User management methods then report that. `uis` and
-    `console` describe the UIs `list_uis` reports.
+    `console` describe the UIs `list_uis` reports. Without `operations`, the
+    Operation methods report that Operations are disabled.
     """
     ns = Namespace()
     tags = ["api"]
@@ -222,6 +252,17 @@ def build_system_namespace(
             return _store().find_user(ref)
         except UnknownUser as exc:
             raise InvalidParams(str(exc)) from None
+
+    def _runner() -> OperationRunner:
+        if operations is None:
+            raise InvalidParams("Operations are disabled on this server")
+        return operations
+
+    def _own_operation(operation_id: str) -> Operation:
+        op = _runner().store.get(operation_id)
+        if op is None or (op.owner != _operation_owner() and not _is_admin()):
+            raise NotFound(f"No operation {operation_id!r}")
+        return op
 
     # -- Introspection methods --
 
@@ -500,6 +541,78 @@ def build_system_namespace(
                 result[initiator] = f"{user.name} <{user.email}>" if user.email else user.name
         return result
 
+    # -- Operations --
+
+    async def submit(
+        method: str,
+        params: dict[str, Any] | list[Any] | None = None,
+        operation_id: str | None = None,
+    ) -> Operation:
+        """
+        Start `method` with `params` in the background and return its Operation
+        at once. Needs what a direct call needs. Resubmitting an `operation_id`
+        with the same method and params returns the existing Operation; any
+        other use of a live id is a conflict.
+        """
+        runner = _runner()
+        if runner.dispatcher is None:
+            raise InternalError("Operations are not attached to a server")
+        if operation_id is not None and not _OPERATION_ID.fullmatch(operation_id):
+            raise InvalidParams(
+                "operation_id must be 1-128 letters, digits, '.', '_', ':' or '-', "
+                + "starting with a letter or digit"
+            )
+        call = runner.dispatcher.prepare(current_caller.get(), method, params)
+        try:
+            return runner.submit(call, _operation_owner(), operation_id or new_operation_id())
+        except OperationConflict as exc:
+            raise Conflict(str(exc)) from None
+
+    async def get_operation(id: str, wait_seconds: float = 0) -> Operation:
+        """
+        An Operation of yours (any, with `admin`), with its result or error once
+        finished. With `wait_seconds`, waits up to that long (at most 15 s) for
+        a running Operation to finish.
+        """
+        op = _own_operation(id)
+        if not op.finished and wait_seconds > 0:
+            await _runner().wait(id, min(wait_seconds, MAX_WAIT_SECONDS))
+            op = _own_operation(id)
+        return op
+
+    def list_operations(state: OperationState | None = None) -> list[Operation]:
+        """Your Operations (everyone's, with `admin`), newest first, without results."""
+        if state is not None:
+            try:
+                state = OperationState(state)
+            except ValueError:
+                raise InvalidParams(f"Unknown state {state!r}") from None
+        owner = None if _is_admin() else _operation_owner()
+        return _runner().store.list(owner=owner, state=state)
+
+    def cancel_operation(id: str) -> Operation:
+        """
+        Cancel a running Operation; a finished one is left as is. An async
+        method is stopped; a sync one runs on, but its result is discarded.
+        """
+        _ = _own_operation(id)
+        _runner().cancel(id)
+        return _own_operation(id)
+
+    def delete_operation(id: str) -> bool:
+        """Delete an Operation, cancelling it first if it is running."""
+        _ = _own_operation(id)
+        _runner().cancel(id)
+        return _runner().store.delete(id)
+
+    def purge_operations(older_than: float) -> int:
+        """
+        Delete every finished Operation that finished at least `older_than`
+        seconds ago. Returns how many.
+        """
+        check(Action.admin)
+        return _runner().store.purge(timedelta(seconds=older_than))
+
     # -- User management (admin) --
 
     def list_users() -> list[User]:
@@ -594,6 +707,12 @@ def build_system_namespace(
         (list_tokens, "list_tokens"),
         (revoke_token, "revoke_token"),
         (describe_initiators, "describe_initiators"),
+        (submit, "submit"),
+        (get_operation, "get_operation"),
+        (list_operations, "list_operations"),
+        (cancel_operation, "cancel_operation"),
+        (delete_operation, "delete_operation"),
+        (purge_operations, "purge_operations"),
         (list_users, "list_users"),
         (list_roles, "list_roles"),
         (create_service_user, "create_service_user"),

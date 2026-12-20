@@ -76,6 +76,7 @@ nav:
       - woodglue.caddy: reference/caddy.md
       - woodglue.client: reference/client.md
       - woodglue.rpc_errors: reference/rpc-errors.md
+      - woodglue.operations: reference/operations.md
       - woodglue.type_ref: reference/type-ref.md
       - woodglue.ui_support: reference/ui-support.md
       - woodglue.cli: reference/cli.md
@@ -84,6 +85,7 @@ nav:
       - apps:
           - woodglue.apps.server: reference/apps-server.md
           - woodglue.apps.rpc: reference/apps-rpc.md
+          - woodglue.apps.operation_runner: reference/apps-operation-runner.md
           - woodglue.apps.llm_docs: reference/apps-llm-docs.md
           - woodglue.apps.authn: reference/apps-authn.md
           - woodglue.apps.auth_pages: reference/apps-auth-pages.md

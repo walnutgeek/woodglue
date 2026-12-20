@@ -40,6 +40,23 @@ client with no arguments; `resolve_endpoint` documents the order.
 A JSON-RPC error response raises `WoodglueRpcError`, or for a standard code the
 matching class from `woodglue.rpc_errors` (e.g. `NotFound`), which is also a
 `WoodglueRpcError`.
+
+A call that may outlast the HTTP request (Tornado's 20 s default timeout) can
+run in the background as an Operation (see `woodglue.operations`):
+
+```
+op = client.submit("reports.backfill", operation_id="backfill-2026-10", since="2026-10-01")
+result = client.wait(op.id)  # typed like `call`; raises the call's error
+```
+
+`wait` long-polls `system.get_operation` 15 s at a time; with a `timeout` it
+raises `OperationPending` if the Operation is still running then, and
+`OperationCancelled` for a cancelled one. A client that gives up or crashes can
+`wait` or `get_operation` again later, until the result expires on the server.
+Resubmitting the same `operation_id` with the same arguments returns the
+existing Operation rather than running the method again, so a retry is safe.
+`submit` takes the method name positionally and reserves `operation_id` for
+itself, so it cannot pass a method parameter of that name.
 """
 
 from __future__ import annotations
@@ -60,7 +77,8 @@ from pydantic_core import to_jsonable_python
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.ioloop import IOLoop
 
-from woodglue.rpc_errors import client_error
+from woodglue.operations import Operation, OperationState
+from woodglue.rpc_errors import INTERNAL_ERROR, client_error
 from woodglue.type_ref import parse_type_ref, type_adapter
 
 logger = logging.getLogger(__name__)
@@ -73,6 +91,25 @@ R_co = TypeVar("R_co", covariant=True)
 
 _SPEC_RETRY_SECONDS = 30.0
 """How long after a failed lazy spec fetch before a call tries again."""
+
+_POLL_SECONDS = 15.0
+"""Long-poll length of `wait`, the server's cap, under the 20 s request timeout."""
+
+
+class OperationPending(Exception):
+    """Raised by `wait` when the Operation is still running at its timeout."""
+
+    def __init__(self, operation_id: str) -> None:
+        self.operation_id: str = operation_id
+        super().__init__(f"Operation {operation_id!r} is still running")
+
+
+class OperationCancelled(Exception):
+    """Raised by `wait` for an Operation that was cancelled."""
+
+    def __init__(self, operation_id: str) -> None:
+        self.operation_id: str = operation_id
+        super().__init__(f"Operation {operation_id!r} was cancelled")
 
 
 def _local_admin_token(auth_db: Path) -> str | None:
@@ -298,13 +335,18 @@ class WoodglueClient:
         `kwargs` are sent as the JSON-RPC `params` object. Any value pydantic
         can dump (models, nested containers, dates, enums) is serialized.
         """
+        result = await self._request(method, kwargs)
+        return await self._decode(method, result, return_type, resolver)
+
+    async def _request(self, method: str, params: dict[str, Any]) -> Any:
+        """Send one JSON-RPC request and return its raw result."""
         self._request_id += 1
 
         body = json.dumps(
             {
                 "jsonrpc": "2.0",
                 "method": method,
-                "params": to_jsonable_python(kwargs),
+                "params": to_jsonable_python(params),
                 "id": self._request_id,
             }
         )
@@ -326,8 +368,15 @@ class WoodglueClient:
             err = data["error"]
             raise client_error(err)
 
-        result = data.get("result")
+        return data.get("result")
 
+    async def _decode(
+        self,
+        method: str,
+        result: Any,
+        return_type: Any,
+        resolver: Callable[[str], type | None] | None,
+    ) -> Any:
         resolved_type = return_type
         if resolved_type is None:
             await self._ensure_spec()
@@ -338,6 +387,58 @@ class WoodglueClient:
         if resolved_type is None:
             return result
         return type_adapter(resolved_type).validate_python(result)
+
+    async def submit(
+        self, method: str, /, operation_id: str | None = None, **params: Any
+    ) -> Operation:
+        """
+        Start `method` in the background and return its Operation. Reusing an
+        `operation_id` for the same call returns the existing Operation rather
+        than running it again.
+        """
+        result = await self._request(
+            "system.submit",
+            {"method": method, "params": params, "operation_id": operation_id},
+        )
+        return Operation.model_validate(result)
+
+    async def get_operation(self, operation_id: str, wait_seconds: float = 0) -> Operation:
+        """The Operation, waiting up to `wait_seconds` (at most 15) for it to finish."""
+        result = await self._request(
+            "system.get_operation", {"id": operation_id, "wait_seconds": wait_seconds}
+        )
+        return Operation.model_validate(result)
+
+    async def wait(
+        self,
+        operation_id: str,
+        timeout: float | None = None,
+        *,
+        return_type: Any = None,
+        resolver: Callable[[str], type | None] | None = None,
+    ) -> Any:
+        """
+        Wait for an Operation and return its result, decoded as `call` decodes
+        the method's result. Raises the error a direct call would have raised,
+        `OperationCancelled`, or `OperationPending` if it is still running
+        after `timeout` seconds (`None` waits indefinitely).
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            poll = (
+                _POLL_SECONDS
+                if deadline is None
+                else min(_POLL_SECONDS, max(0.0, deadline - time.monotonic()))
+            )
+            op = await self.get_operation(operation_id, wait_seconds=poll)
+            if op.state == OperationState.succeeded:
+                return await self._decode(op.method, op.result, return_type, resolver)
+            if op.state == OperationState.failed:
+                raise client_error(op.error or {"code": INTERNAL_ERROR, "message": "Failed"})
+            if op.state == OperationState.cancelled:
+                raise OperationCancelled(operation_id)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise OperationPending(operation_id)
 
 
 async def _make_client(base_url: str, token: str | None, data_dir: Path | None) -> WoodglueClient:
@@ -426,6 +527,27 @@ class SyncWoodglueClient:
         """Blocking `WoodglueClient.call`."""
         return self._run(
             self._client.call, method, return_type=return_type, resolver=resolver, **kwargs
+        )
+
+    def submit(self, method: str, /, operation_id: str | None = None, **params: Any) -> Operation:
+        """Blocking `WoodglueClient.submit`."""
+        return self._run(self._client.submit, method, operation_id, **params)
+
+    def get_operation(self, operation_id: str, wait_seconds: float = 0) -> Operation:
+        """Blocking `WoodglueClient.get_operation`."""
+        return self._run(self._client.get_operation, operation_id, wait_seconds)
+
+    def wait(
+        self,
+        operation_id: str,
+        timeout: float | None = None,
+        *,
+        return_type: Any = None,
+        resolver: Callable[[str], type | None] | None = None,
+    ) -> Any:
+        """Blocking `WoodglueClient.wait`."""
+        return self._run(
+            self._client.wait, operation_id, timeout, return_type=return_type, resolver=resolver
         )
 
     def ns(self, namespace: str) -> NamespaceClient[Any]:

@@ -33,31 +33,42 @@ Errors raised by a node:
   `-32603 "Internal error"` with no message leaked to the client, and is
   logged at ERROR with its traceback. So does a `WoodglueRpcError` a nested
   client call raised.
+
+`Dispatcher.prepare` does the resolution, access checks and parameter
+validation above, and `PreparedCall.run` calls the node as its Caller;
+`error_object` maps what a node raised. `system.submit` shares all three, so a
+call submitted as an Operation (see `woodglue.apps.operation_runner`) fails
+the same way a direct call does.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, cast
 
 import tornado.web
 from lythonic.compose.dag_provenance import initiated_by
+from lythonic.compose.namespace import NamespaceNode
 from pydantic import BaseModel, ValidationError
 from pydantic_core import to_jsonable_python
 from typing_extensions import override
 
 from woodglue.access import AccessDenied, Caller, current_caller, required_action
 from woodglue.apps.authn import AuthVia, authenticate, is_same_origin
+from woodglue.mount import MountContext, current_mount
 from woodglue.rpc_errors import (
     FORBIDDEN,
     INTERNAL_ERROR,
-    INVALID_PARAMS,
     INVALID_REQUEST,
-    METHOD_NOT_FOUND,
     PARSE_ERROR,
     UNAUTHORIZED,
+    Forbidden,
+    InvalidParams,
+    MethodNotFound,
     RpcError,
     WoodglueRpcError,
 )
@@ -72,7 +83,7 @@ def _error_response(
 ) -> dict[str, Any]:
     error: dict[str, Any] = {"code": code, "message": message}
     if data is not None:
-        error["data"] = _serialize_result(data)
+        error["data"] = serialize_result(data)
     return {
         "jsonrpc": "2.0",
         "error": error,
@@ -80,16 +91,157 @@ def _error_response(
     }
 
 
-def _serialize_result(result: Any) -> Any:
+def serialize_result(result: Any) -> Any:
     """
     Serialize a result for JSON-RPC response. Anything pydantic can dump is
     converted (models in mode `json`); other objects fall back to `str()`.
 
     >>> from datetime import date
-    >>> _serialize_result({"day": date(2026, 1, 2), "pair": (1, 2)})
+    >>> serialize_result({"day": date(2026, 1, 2), "pair": (1, 2)})
     {'day': '2026-01-02', 'pair': [1, 2]}
     """
     return to_jsonable_python(result, fallback=str)
+
+
+def error_object(exc: BaseException, method: str) -> dict[str, Any]:
+    """
+    The JSON-RPC error object for an exception a method raised, logged as the
+    module docstring describes. Shared by direct calls and Operations.
+    """
+    if isinstance(exc, AccessDenied):
+        logger.warning("Access denied calling %s: %s", method, exc)
+        return {"code": FORBIDDEN, "message": str(exc)}
+    # An error from a nested client call; its code is not the caller's.
+    if isinstance(exc, RpcError) and not isinstance(exc, WoodglueRpcError):
+        # Expected, client-caused failure: no traceback.
+        logger.warning("RPC error calling %s: %d %s", method, exc.code, exc.message)
+        error: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if exc.data is not None:
+            error["data"] = serialize_result(exc.data)
+        return error
+    logger.error("Internal error calling %s", method, exc_info=exc)
+    return {"code": INTERNAL_ERROR, "message": "Internal error"}
+
+
+@dataclass
+class PreparedCall:
+    """
+    A method call that passed resolution, access checks and parameter
+    validation, ready to `run`. `params` are the call's parameters as named
+    JSON values, before models are built from them.
+    """
+
+    method: str
+    node: NamespaceNode
+    params: dict[str, Any]
+    kwargs: dict[str, Any]
+    caller: Caller | None
+    mount: MountContext | None
+
+    @property
+    def is_async(self) -> bool:
+        fn = self.node._decorated or self.node.method.o  # pyright: ignore[reportPrivateUsage]
+        return inspect.iscoroutinefunction(fn)
+
+    async def run(self, *, sync_in_thread: bool = False) -> Any:
+        """
+        Call the method as its Caller, in its namespace's mount, attributing
+        any runs it starts to the Caller. With `sync_in_thread`, a sync method
+        runs in a worker thread, which gets a copy of that context.
+        """
+        mount_token = current_mount.set(self.mount) if self.mount else None
+        caller_token = current_caller.set(self.caller)
+        try:
+            with initiated_by(self.caller.user_id or "anonymous" if self.caller else None):
+                if sync_in_thread and not self.is_async:
+                    result = await asyncio.to_thread(self.node, **self.kwargs)
+                else:
+                    result = self.node(**self.kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+        finally:
+            current_caller.reset(caller_token)
+            if mount_token is not None:
+                current_mount.reset(mount_token)
+
+
+class Dispatcher:
+    """
+    Resolves JSON-RPC method names to `PreparedCall`s. `method_index` maps
+    each prefix to its exposed nodes; `mounts` maps a prefix to its mount.
+    """
+
+    def __init__(
+        self,
+        method_index: dict[str, dict[str, NamespaceNode]],
+        mounts: dict[str, MountContext],
+    ) -> None:
+        self.method_index: dict[str, dict[str, NamespaceNode]] = method_index
+        self.mounts: dict[str, MountContext] = mounts
+
+    def prepare(self, caller: Caller | None, method: str, params: Any) -> PreparedCall:
+        """
+        Resolve `method` for `caller` and validate `params` (a JSON array,
+        object, or `None`). Raises `RpcError` for an unknown or hidden method,
+        a missing Grant, or invalid parameters.
+        """
+        dot_pos = method.find(".")
+        prefix = method[:dot_pos] if dot_pos >= 0 else ""
+        node = self.method_index.get(prefix, {}).get(method[dot_pos + 1 :])
+        if (
+            dot_pos < 0
+            or node is None
+            or (prefix != SYSTEM_PREFIX and caller is not None and not caller.can_see(prefix))
+        ):
+            raise MethodNotFound(f"Method not found: {method}")
+        # System methods check the action they need against the namespace they touch.
+        if prefix != SYSTEM_PREFIX and caller is not None:
+            action = required_action(node.requires)
+            if not caller.can(action, prefix):
+                raise Forbidden(str(AccessDenied(action, prefix)))
+
+        method_args = node.method.args
+        if params is None:
+            named: dict[str, Any] = {}
+        elif isinstance(params, list):
+            # Positional params: zip with declared arg names
+            named = {
+                arg_info.name: value
+                for arg_info, value in zip(method_args, cast(list[Any], params), strict=False)
+            }
+        elif isinstance(params, dict):
+            named = dict(cast(dict[str, Any], params))
+        else:
+            raise InvalidParams("params must be an array or object")
+
+        for arg_info in method_args:
+            if not arg_info.is_optional and arg_info.name not in named:
+                raise InvalidParams(f"Missing required parameter: {arg_info.name}")
+
+        # Deserialize BaseModel params
+        kwargs = dict(named)
+        try:
+            for arg_info in method_args:
+                if (
+                    arg_info.name in kwargs
+                    and isinstance(arg_info.annotation, type)
+                    and issubclass(arg_info.annotation, BaseModel)
+                ):
+                    kwargs[arg_info.name] = arg_info.annotation.model_validate(
+                        kwargs[arg_info.name]
+                    )
+        except ValidationError as exc:
+            raise InvalidParams(f"Invalid parameters: {exc}") from None
+
+        return PreparedCall(
+            method=method,
+            node=node,
+            params=named,
+            kwargs=kwargs,
+            caller=caller,
+            mount=self.mounts.get(prefix),
+        )
 
 
 class JsonRpcHandler(tornado.web.RequestHandler):
@@ -159,134 +311,22 @@ class JsonRpcHandler(tornado.web.RequestHandler):
             return
 
         method: str = body["method"]
-        params: Any = body.get("params")
-
-        # Resolve namespace and method via dot prefix
-        method_index: dict[str, dict[str, Any]] = self.application.settings["method_index"]
-
-        dot_pos = method.find(".")
-        if dot_pos < 0:
-            self.write(_error_response(METHOD_NOT_FOUND, f"Method not found: {method}", request_id))
-            return
-
-        prefix = method[:dot_pos]
-        method_name = method[dot_pos + 1 :]
-
-        methods = method_index.get(prefix)
-        if methods is None:
-            self.write(_error_response(METHOD_NOT_FOUND, f"Method not found: {method}", request_id))
-            return
-
-        node = methods.get(method_name)
-        if node is None or (
-            prefix != SYSTEM_PREFIX and self.caller is not None and not self.caller.can_see(prefix)
-        ):
-            self.write(_error_response(METHOD_NOT_FOUND, f"Method not found: {method}", request_id))
-            return
-        # System methods check the action they need against the namespace they touch.
-        if prefix != SYSTEM_PREFIX and self.caller is not None:
-            action = required_action(node.requires)
-            if not self.caller.can(action, prefix):
-                denied = AccessDenied(action, prefix)
-                self.write(_error_response(FORBIDDEN, str(denied), request_id))
-                return
-
-        # Build kwargs from params
-        kwargs: dict[str, Any] = {}
-        method_args = node.method.args
-
-        if params is not None:
-            if isinstance(params, list):
-                # Positional params: zip with declared arg names
-                for arg_info, value in zip(method_args, params, strict=False):
-                    kwargs[arg_info.name] = value
-            elif isinstance(params, dict):
-                kwargs = dict(params)
-            else:
-                self.write(
-                    _error_response(
-                        INVALID_PARAMS,
-                        "params must be an array or object",
-                        request_id,
-                    )
-                )
-                return
-
-        # Validate required params
-        for arg_info in method_args:
-            if not arg_info.is_optional and arg_info.name not in kwargs:
-                self.write(
-                    _error_response(
-                        INVALID_PARAMS,
-                        f"Missing required parameter: {arg_info.name}",
-                        request_id,
-                    )
-                )
-                return
-
-        # Deserialize BaseModel params
+        dispatcher: Dispatcher = self.application.settings["dispatcher"]
         try:
-            for arg_info in method_args:
-                if (
-                    arg_info.name in kwargs
-                    and isinstance(arg_info.annotation, type)
-                    and issubclass(arg_info.annotation, BaseModel)
-                ):
-                    kwargs[arg_info.name] = arg_info.annotation.model_validate(
-                        kwargs[arg_info.name]
-                    )
-        except ValidationError as exc:
-            self.write(
-                _error_response(
-                    INVALID_PARAMS,
-                    f"Invalid parameters: {exc}",
-                    request_id,
-                )
-            )
-            return
-
-        # Set current_mount context var for this namespace
-        from woodglue.mount import MountContext, current_mount
-
-        mounts: dict[str, MountContext] = self.application.settings.get("mounts", {})
-        mount = mounts.get(prefix)
-        token = current_mount.set(mount) if mount else None
-        caller_token = current_caller.set(self.caller)
-
-        # Call the method, attributing any runs it starts to the Caller
-        try:
-            with initiated_by(self.caller.user_id or "anonymous" if self.caller else None):
-                result = node(**kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
-        except AccessDenied as exc:
-            logger.warning("Access denied calling %s: %s", method, exc)
-            self.write(_error_response(FORBIDDEN, str(exc), request_id))
-            return
-        except WoodglueRpcError:
-            # An error from a nested client call; its code is not the caller's.
-            logger.exception("Internal error calling %s", method)
-            self.write(_error_response(INTERNAL_ERROR, "Internal error", request_id))
-            return
+            call = dispatcher.prepare(self.caller, method, body.get("params"))
         except RpcError as exc:
-            # Expected, client-caused failure: no traceback.
-            logger.warning("RPC error calling %s: %d %s", method, exc.code, exc.message)
             self.write(_error_response(exc.code, exc.message, request_id, exc.data))
             return
-        except Exception:
-            logger.exception("Internal error calling %s", method)
-            self.write(_error_response(INTERNAL_ERROR, "Internal error", request_id))
+        try:
+            result = await call.run()
+        except Exception as exc:
+            self.write({"jsonrpc": "2.0", "error": error_object(exc, method), "id": request_id})
             return
-        finally:
-            current_caller.reset(caller_token)
-            if token is not None:
-                current_mount.reset(token)
 
-        # Return result
         self.write(
             {
                 "jsonrpc": "2.0",
-                "result": _serialize_result(result),
+                "result": serialize_result(result),
                 "id": request_id,
             }
         )

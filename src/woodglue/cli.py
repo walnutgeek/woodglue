@@ -119,6 +119,7 @@ def _resolve_storage(config: WoodglueConfig, data_dir: Path) -> None:
         storage.log_file = resolve_file(data_dir, user_log_file, "wgl.log")
     # Resolve auth_db (woodglue-specific)
     storage.auth_db = resolve_file(data_dir, storage.auth_db, "auth.db")
+    storage.operations_db = resolve_file(data_dir, storage.operations_db, "operations.db")
     for entry in config.uis.values():
         if entry.path is not None and not is_package_ref(entry.path):
             entry.path = str(data_dir / entry.path)
@@ -242,6 +243,18 @@ def start(ctx: RunContext) -> None:  # pyright: ignore[reportUnusedParameter]
     api_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ui_processes = UiProcesses(config.uis, f"http://{api_host}:{port}", data_dir)
 
+    from datetime import timedelta
+
+    from woodglue.apps.operation_runner import OperationRunner
+    from woodglue.operations import OperationStore
+
+    assert config.storage.operations_db is not None
+    operations = OperationRunner(
+        OperationStore(
+            config.storage.operations_db, ttl=timedelta(hours=config.operations.ttl_hours)
+        )
+    )
+
     # Always mount the system namespace (introspection + engine facade)
     from woodglue.apps.system_api import build_system_namespace
 
@@ -252,6 +265,7 @@ def start(ctx: RunContext) -> None:  # pyright: ignore[reportUnusedParameter]
         uis=config.uis,
         console=config.ui.enabled,
         ui_processes=ui_processes,
+        operations=operations,
     )
     system_entry = NamespaceEntry(gref="builtin:system", expose_api=True)
     namespaces["system"] = (system_ns, system_entry)
@@ -264,6 +278,7 @@ def start(ctx: RunContext) -> None:  # pyright: ignore[reportUnusedParameter]
         mounts=mounts,
         auth_store=auth_store,
         ui_processes=ui_processes,
+        operations=operations,
     )
     server = app.listen(port, host)
     print(f"Woodglue listening on http://{host}:{port}")
@@ -287,6 +302,7 @@ def start(ctx: RunContext) -> None:  # pyright: ignore[reportUnusedParameter]
         server.stop()
         await registry.stop_all()
         await ui_processes.stop_all()
+        await operations.stop()
         ioloop.stop()
 
     _install_shutdown_handlers(
@@ -297,7 +313,8 @@ def start(ctx: RunContext) -> None:  # pyright: ignore[reportUnusedParameter]
     pid_path = _pid_file(data_dir)
     pid_path.write_text(str(os.getpid()))
 
-    # Start trigger managers, then UI processes, once the IOLoop is running
+    # Start the Operation sweep, trigger managers, then UI processes, once the IOLoop is running
+    ioloop.add_callback(operations.start)
     if registry.has_engines():
         ioloop.add_callback(registry.start_all)
     if ui_processes.has_processes():
