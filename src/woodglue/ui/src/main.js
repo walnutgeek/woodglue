@@ -178,7 +178,9 @@ function renderSidebar() {
 
   const sorted = Object.entries(state.namespaces).sort((a, b) => a[0].localeCompare(b[0]));
   for (const [prefix, info] of sorted) {
-    const isActive = state.selectedNs === prefix && state.view !== "method";
+    // Keep the method list expanded while viewing a method; highlight the method instead of the namespace.
+    const isExpanded = state.selectedNs === prefix;
+    const isActive = isExpanded && state.view !== "method";
     const dotClass = info.run_engine ? "engine" : info.expose_api ? "api" : "idle";
 
     html += `<div class="ns-item ${isActive ? "active" : ""}" data-ns="${prefix}">
@@ -191,14 +193,15 @@ function renderSidebar() {
     </div>`;
 
     // Show methods under active namespace
-    if (isActive && info.expose_api && info.methods && info.methods.length > 0) {
+    if (isExpanded && info.expose_api && info.methods && info.methods.length > 0) {
       html += '<div class="method-group">';
       for (const m of info.methods) {
         const qualified = `${prefix}.${m.nsref}`;
         const needs = m.required_action && m.required_action !== "call"
           ? ` <span class="badge badge-requires">${escapeHtml(m.required_action)}</span>`
           : "";
-        const cls = m.can_call === false ? "method-link method-locked" : "method-link";
+        let cls = m.can_call === false ? "method-link method-locked" : "method-link";
+        if (state.view === "method" && state.selectedMethod === qualified) cls += " active";
         const title = m.can_call === false
           ? ` title="Requires '${escapeHtml(m.required_action)}' on ${escapeHtml(prefix)}"`
           : "";
@@ -216,7 +219,9 @@ function renderSidebar() {
     }
   }
   html += renderAccountSection();
+  const scrollTop = nav.scrollTop;
   nav.innerHTML = html;
+  nav.scrollTop = scrollTop;
   bindAccountSection(nav);
 
   // Bind namespace clicks
